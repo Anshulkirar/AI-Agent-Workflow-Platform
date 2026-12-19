@@ -1,0 +1,41 @@
+{
+  "input_name": "JavaScript/TypeScript dependency updates",
+  "analysis_method": "npm-check-updates",
+  "status": "success",
+  "result": {
+    "finding": "4 dependency update(s) available",
+    "confidence": "high",
+    "evidence": [
+      "C:\\Users\\ANSHUL\\Desktop\\AgentFlow\\.github\\modernize\\.memory\\runs\\20261219191213\\javascript\\js-assessment-report.md"
+    ],
+    "values": [
+      {
+        "category": "Updates",
+        "package": "prettier",
+        "current": "^3.9.10",
+        "latest": "^3.10.3"
+      },
+      {
+        "category": "Updates",
+        "package": "turbo",
+        "current": "^2.5.0",
+        "latest": "^2.11.17"
+      },
+      {
+        "category": "Updates",
+        "package": "npm",
+        "current": "10.9.0",
+        "latest": "12.2.3"
+      },
+      {
+        "category": "Updates",
+        "package": "typescript",
+        "current": "^5.9.0",
+        "latest": "^7.1.2"
+      }
+    ]
+  },
+  "execution_time_seconds": 0,
+  "timestamp": "2026-12-19T19:12:46.987Z",
+  "run_id": "20261219191213"
+}
