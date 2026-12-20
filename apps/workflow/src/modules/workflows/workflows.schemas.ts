@@ -103,6 +103,28 @@ export const graphSchema = z
         });
     }
     if (graph.nodes.length === 0) return;
+    const adjacency = new Map(graph.nodes.map((node) => [node.id, [] as string[]]));
+    for (const edge of graph.edges) adjacency.get(edge.source)?.push(edge.target);
+    const visiting = new Set<string>();
+    const visited = new Set<string>();
+    const visit = (id: string): boolean => {
+      if (visiting.has(id)) return true;
+      if (visited.has(id)) return false;
+      visiting.add(id);
+      for (const next of adjacency.get(id) ?? []) if (visit(next)) return true;
+      visiting.delete(id);
+      visited.add(id);
+      return false;
+    };
+    if (graph.nodes.some((node) => visit(node.id)))
+      ctx.addIssue({ code: "custom", path: ["edges"], message: "Workflow graph must not contain cycles." });
+
+    for (const node of graph.nodes) {
+      if (node.data.kind === "tool" && !node.data.toolId)
+        ctx.addIssue({ code: "custom", path: ["nodes"], message: `Tool node "${node.id}" requires toolId.` });
+      if (node.data.kind === "agent" && !node.data.config.agentId)
+        ctx.addIssue({ code: "custom", path: ["nodes"], message: `Agent node "${node.id}" requires agentId.` });
+    }
     const kinds = graph.nodes
       .filter((node) => ["input", "output"].includes(node.data.kind))
       .map((node) => node.data.kind);

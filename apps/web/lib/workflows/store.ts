@@ -1,12 +1,19 @@
+import { useEffect } from "react";
 import type { ModelSettings, Workflow } from "@/lib/agents/types";
 import { createCollectionStore, makeId } from "@/lib/create-store";
 import { workspaceModelDefaults } from "@/lib/settings/store";
-import { seedWorkflows } from "./seed";
+import { workflowsApi } from "./api";
 import type { WorkflowInput, WorkflowRecord } from "./types";
 
-const collection = createCollectionStore<WorkflowRecord>({ key: "agentflow-workflows-v1", seed: seedWorkflows });
+const collection = createCollectionStore<WorkflowRecord>({ key: "agentflow-workflows-v1", seed: [] });
 
-export const useWorkflows = collection.useAll;
+export function useWorkflows() {
+  const items = collection.useAll();
+  useEffect(() => {
+    void workflowsApi.list().then(collection.write).catch(() => {});
+  }, []);
+  return items;
+}
 
 export function useWorkflow(id: string) {
   return useWorkflows().find((workflow) => workflow.id === id);

@@ -36,6 +36,7 @@ export type PublicUser = {
   email: string;
   name: string;
   createdAt: string;
+  role: "member" | "admin";
 };
 
 export type RegisterRequest = { name: string; email: string; password: string };
@@ -49,7 +50,7 @@ export type AuthResponse = { user: PublicUser };
 export type MeResponse = { user: PublicUser; session: { expiresAt: string } };
 
 /** Auth service → gateway, from the internal-only `POST /internal/sessions/verify`. */
-export type SessionVerification = { userId: string; sessionId: string };
+export type SessionVerification = { userId: string; sessionId: string; role: "member" | "admin" };
 
 // --- Workflows ---
 export type WorkflowStatus = "active" | "paused" | "draft" | "archived";

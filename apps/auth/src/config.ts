@@ -11,6 +11,10 @@ const envSchema = z
       .default("info"),
 
     AUTH_DATABASE_URL: z.url({ protocol: /^postgres(ql)?$/ }),
+    BOOTSTRAP_ADMIN_EMAIL: z.preprocess(
+      (value) => (value === "" ? undefined : value),
+      z.email().optional(),
+    ),
 
     // Unset means "Secure in production only" (resolved below).
     COOKIE_SECURE: z.stringbool().optional(),

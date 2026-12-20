@@ -1,10 +1,17 @@
+import { useEffect } from "react";
 import { createCollectionStore, makeId } from "@/lib/create-store";
-import { seedDocs } from "./seed";
+import { knowledgeApi } from "./api";
 import type { KnowledgeDoc } from "./types";
 
-const collection = createCollectionStore<KnowledgeDoc>({ key: "agentflow-knowledge-v1", seed: seedDocs, limit: 300 });
+const collection = createCollectionStore<KnowledgeDoc>({ key: "agentflow-knowledge-v1", seed: [], limit: 300 });
 
-export const useKnowledgeDocs = collection.useAll;
+export function useKnowledgeDocs() {
+  const items = collection.useAll();
+  useEffect(() => {
+    void knowledgeApi.list().then(collection.write).catch(() => {});
+  }, []);
+  return items;
+}
 
 const now = () => new Date().toISOString();
 

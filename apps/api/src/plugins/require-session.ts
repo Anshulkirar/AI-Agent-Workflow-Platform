@@ -13,6 +13,7 @@ declare module "fastify" {
   interface FastifyInstance {
     /** Route guard: `{ preHandler: app.requireSession }`. Sets `request.identity` or answers 401. */
     requireSession: preHandlerAsyncHookHandler;
+    requireRole: (...roles: Array<SessionVerification["role"]>) => preHandlerAsyncHookHandler;
   }
   interface FastifyRequest {
     identity?: SessionVerification;
@@ -64,6 +65,19 @@ export function registerRequireSession(
 
       request.identity = (await response.json()) as SessionVerification;
     },
+  );
+
+  app.decorate(
+    "requireRole",
+    (...roles: Array<SessionVerification["role"]>) =>
+      async function requireRole(request: FastifyRequest, reply) {
+        if (!request.identity) {
+          await app.requireSession(request, reply);
+        }
+        if (!request.identity || !roles.includes(request.identity.role)) {
+          throw new AppError(403, "FORBIDDEN", "You do not have permission to perform this action.");
+        }
+      },
   );
 }
 

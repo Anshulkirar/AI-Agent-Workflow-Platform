@@ -1,10 +1,17 @@
+import { useEffect } from "react";
 import { createCollectionStore, makeId } from "@/lib/create-store";
-import { seedAgents } from "./seed";
+import { agentsApi } from "./api";
 import type { Agent, AgentInput, ModelSettings, Workflow } from "./types";
 
-const collection = createCollectionStore<Agent>({ key: "agentflow-agents-v1", seed: seedAgents });
+const collection = createCollectionStore<Agent>({ key: "agentflow-agents-v1", seed: [] });
 
-export const useAgents = collection.useAll;
+export function useAgents() {
+  const items = collection.useAll();
+  useEffect(() => {
+    void agentsApi.list().then(collection.write).catch(() => {});
+  }, []);
+  return items;
+}
 
 export function useAgent(id: string) {
   return useAgents().find((agent) => agent.id === id);

@@ -54,8 +54,10 @@ beforeAll(async () => {
   );
   upstream.post<{ Body: { token: string } }>("/internal/sessions/verify", async (request, reply) =>
     request.body.token === "good-token"
-      ? { userId: "user-1", sessionId: "session-1" }
-      : reply.code(401).send({ error: { code: "UNAUTHENTICATED", message: "no" } }),
+      ? { userId: "user-1", sessionId: "session-1", role: "member" }
+      : request.body.token === "good-admin-token"
+        ? { userId: "admin-1", sessionId: "admin-session-1", role: "admin" }
+        : reply.code(401).send({ error: { code: "UNAUTHENTICATED", message: "no" } }),
   );
   upstream.get("/things/slow", async () => {
     await sleep(1_000);
@@ -163,6 +165,30 @@ describe("session-protected service", () => {
       sessionId: "session-1",
       cookie: null, // the token never leaves the gateway
     });
+  });
+});
+
+describe("role-protected routes", () => {
+  it("allows the required role and denies other authenticated roles", async () => {
+    const roleApp = gateway();
+    roleApp.get("/__admin-check", { preHandler: roleApp.requireRole("admin") }, () => ({ ok: true }));
+    await roleApp.ready();
+
+    const memberResponse = await roleApp.inject({
+      method: "GET",
+      url: "/__admin-check",
+      cookies: { af_session: "good-token" },
+    });
+    const adminResponse = await roleApp.inject({
+      method: "GET",
+      url: "/__admin-check",
+      cookies: { af_session: "good-admin-token" },
+    });
+
+    expect(memberResponse.statusCode).toBe(403);
+    expect(memberResponse.json().error.code).toBe("FORBIDDEN");
+    expect(adminResponse.statusCode).toBe(200);
+    await roleApp.close();
   });
 });
 

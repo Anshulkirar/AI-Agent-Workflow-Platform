@@ -9,9 +9,14 @@ import {
   toolPatchSchema,
 } from "./tools.schemas.js";
 import { toolDefinitions, ToolsRepository } from "./tools.repository.js";
+import { executeTool } from "./tool-executor.js";
 
 const ids = z.object({ id: z.uuid() });
 const userIdSchema = z.uuid();
+const asConfig = (value: unknown): Record<string, unknown> =>
+  value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
 
 export function toolsRoutes(
   app: FastifyInstance,
@@ -68,13 +73,57 @@ export function toolsRoutes(
     const { id } = ids.parse(request.params);
     const user = String(request.headers["x-user-id"]);
     await assertOwned(repository, id, user);
-    const result = await repository.setConnectionStatus(
-      user,
-      id,
-      connectionTestSchema.parse(request.body).status,
-      connectionTestSchema.parse(request.body).error,
-    );
-    return result;
+    const requested = connectionTestSchema.parse(request.body);
+    if (requested.status === "needs_setup" || requested.status === "error") {
+      return repository.setConnectionStatus(user, id, requested.status, requested.error);
+    }
+    const tool = await repository.find(user, id);
+    if (!tool) throw notFound("Tool");
+    try {
+      await executeTool(
+        { definitionKey: tool.definitionKey, config: asConfig(tool.config) },
+        await repository.credentials(user, id),
+        tool.definitionKey === "web_search"
+          ? "AgentFlow connectivity test"
+          : tool.definitionKey === "postgres"
+            ? "SELECT 1"
+            : undefined,
+      );
+      return repository.setConnectionStatus(user, id, "connected");
+    } catch (error) {
+      return repository.setConnectionStatus(
+        user,
+        id,
+        "error",
+        error instanceof Error ? error.message : "Connection test failed",
+      );
+    }
+  });
+  app.post("/tools/:id/execute", async (request, reply) => {
+    const { id } = ids.parse(request.params);
+    const user = String(request.headers["x-user-id"]);
+    await assertOwned(repository, id, user);
+    const tool = await repository.find(user, id);
+    if (!tool) throw notFound("Tool");
+    if (!tool.enabled) {
+      return reply.code(409).send({ error: { code: "TOOL_DISABLED", message: "Tool is disabled." } });
+    }
+    try {
+      return {
+        result: await executeTool(
+          { definitionKey: tool.definitionKey, config: asConfig(tool.config) },
+          await repository.credentials(user, id),
+          request.body,
+        ),
+      };
+    } catch (error) {
+      return reply.code(502).send({
+        error: {
+          code: "TOOL_EXECUTION_FAILED",
+          message: error instanceof Error ? error.message : "Tool execution failed.",
+        },
+      });
+    }
   });
   app.get("/tools/:id/agents", async (request) => {
     const { id } = ids.parse(request.params);

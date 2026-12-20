@@ -12,6 +12,7 @@ const env = z
       AGENT_SERVICE_URL: z.string().default("http://127.0.0.1:4003"),
       EXECUTION_SERVICE_URL: z.string().default("http://127.0.0.1:4004"),
       TOOLS_SERVICE_URL: z.string().default("http://127.0.0.1:4005"),
+      WORKER_CONCURRENT_JOBS: z.coerce.number().int().min(1).max(32).default(4),
   })
   .parse(process.env);
 const db = createPool(env.EXECUTION_DATABASE_URL);
@@ -20,19 +21,24 @@ const redis = new Redis(env.REDIS_URL, { maxRetriesPerRequest: null });
 const queue = "agentflow:execution:queue";
 const knowledgeQueue = "agentflow:knowledge:queue";
 let stopping = false;
+const consumers = new Set<Promise<void>>();
 
-console.log("[worker] started");
-void consume();
+console.log(JSON.stringify({ level: "info", event: "worker_started", concurrency: env.WORKER_CONCURRENT_JOBS }));
+for (let index = 0; index < env.WORKER_CONCURRENT_JOBS; index++) {
+  consumers.add(consume());
+}
 
-async function consume() {
+async function consume(): Promise<void> {
   while (!stopping) {
     try {
       const job = await redis.brpop(queue, knowledgeQueue, 5);
       if (!job) continue;
+      const startedAt = Date.now();
       if (job[0] === queue) await execute(job[1]);
       else if (knowledgeDb) await processKnowledge(job[1]);
+      console.log(JSON.stringify({ level: "info", event: "job_completed", queue: job[0], durationMs: Date.now() - startedAt }));
     } catch (error) {
-      console.error("execution worker error", error);
+      console.error(JSON.stringify({ level: "error", event: "worker_error", error: error instanceof Error ? error.message : String(error) }));
       await new Promise((resolve) => setTimeout(resolve, 1000));
     }
   }
@@ -62,17 +68,24 @@ async function execute(id: string) {
   await addLog(id, "info", "Execution started");
 
   try {
+    const currentStatus = await db.query<{ status: string }>("SELECT status FROM execution_runs WHERE id=$1", [id]);
+    if (currentStatus.rows[0]?.status === "cancelled") return;
     const output = row.source_type === "workflow"
       ? await executeWorkflow(id, row.source_id, row.input, row.user_id, row.timeout_ms)
       : await simulateExecution(row.timeout_ms);
+    const completionStatus = await db.query<{ status: string }>("SELECT status FROM execution_runs WHERE id=$1", [id]);
+    if (completionStatus.rows[0]?.status === "cancelled") return;
     await db.query(
       `UPDATE execution_runs SET status = 'completed', output = $2, completed_at = now(),
        duration_ms = GREATEST(0, EXTRACT(EPOCH FROM (now() - COALESCE(started_at, now()))) * 1000)::integer, updated_at = now()
        WHERE id = $1 AND status = 'running'`,
       [id, JSON.stringify(output)],
     );
-    await addLog(id, "success", "Execution completed");
+    const finalStatus = await db.query<{ status: string }>("SELECT status FROM execution_runs WHERE id=$1", [id]);
+    if (finalStatus.rows[0]?.status === "completed") await addLog(id, "success", "Execution completed");
   } catch (error) {
+    const caughtStatus = await db.query<{ status: string }>("SELECT status FROM execution_runs WHERE id=$1", [id]);
+    if (caughtStatus.rows[0]?.status === "cancelled") return;
     const message = error instanceof Error ? error.message : "Execution failed";
     const current = await db.query<{ attempt: number; max_attempts: number }>(
       "SELECT attempt, max_attempts FROM execution_runs WHERE id = $1",
@@ -316,9 +329,18 @@ async function executeWorkflowNode(node: WorkflowNode, input: unknown, userId: s
   if (kind === "tool") {
     const id = node.data.toolId;
     if (!id) throw new Error("Tool node has no toolId");
-    const response = await authenticatedFetch(`${env.TOOLS_SERVICE_URL.replace(/\/$/, "")}/tools/${id}`, userId);
+    const response = await authenticatedFetch(
+      `${env.TOOLS_SERVICE_URL.replace(/\/$/, "")}/tools/${id}/execute`,
+      userId,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(input ?? {}),
+      },
+    );
     if (!response.ok) throw new Error(`Tool returned ${response.status}`);
-    return response.json();
+    const executed = await response.json() as { result: unknown };
+    return executed.result;
   }
   if (kind === "agent" || kind === "llm") {
     const agentId = String(node.data.config?.agentId ?? "");
@@ -371,10 +393,12 @@ async function saveNodeRun(runId: string, node: WorkflowNode, status: string, in
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.once(signal, () => {
     stopping = true;
-    void Promise.all([
-      redis.quit(),
-      db.end(),
-      knowledgeDb ? knowledgeDb.end() : Promise.resolve(),
-    ]).then(() => process.exit(0));
+    void Promise.all([...consumers])
+      .then(() => Promise.all([redis.quit(), db.end(), knowledgeDb ? knowledgeDb.end() : Promise.resolve()]))
+      .then(() => process.exit(0))
+      .catch((error) => {
+        console.error(JSON.stringify({ level: "error", event: "shutdown_failed", error: error instanceof Error ? error.message : String(error) }));
+        process.exit(1);
+      });
   });
 }

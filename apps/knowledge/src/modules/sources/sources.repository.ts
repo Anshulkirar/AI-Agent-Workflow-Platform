@@ -123,8 +123,11 @@ export class SourcesRepository {
   }
 
   async remove(userId: string, id: string) {
-    const result = await this.db.query("DELETE FROM knowledge_sources WHERE id = $1 AND user_id = $2 RETURNING id", [id, userId]);
-    return result.rowCount === 1;
+    const result = await this.db.query<{ storage_path: string | null }>(
+      "DELETE FROM knowledge_sources WHERE id = $1 AND user_id = $2 RETURNING storage_path",
+      [id, userId],
+    );
+    return result.rows[0]?.storage_path ?? null;
   }
 
   async retry(id: string) {

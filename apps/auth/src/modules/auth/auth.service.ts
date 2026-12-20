@@ -39,7 +39,11 @@ export function createAuthService(db: Pool, config: Config) {
 
       // User + first session commit together, or not at all.
       return withTransaction(db, async (tx) => {
-        const row = await insertUser(tx, { email: input.email, name: input.name, passwordHash });
+        const role =
+          config.BOOTSTRAP_ADMIN_EMAIL?.toLowerCase() === input.email.toLowerCase()
+            ? "admin"
+            : "member";
+        const row = await insertUser(tx, { email: input.email, name: input.name, passwordHash, role });
         if (!row) {
           throw new AppError(409, "EMAIL_TAKEN", "An account with this email already exists.", [
             { field: "email", message: "An account with this email already exists." },

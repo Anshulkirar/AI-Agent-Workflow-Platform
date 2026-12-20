@@ -26,6 +26,8 @@ import {
   type WorkflowTemplateId,
 } from "@/lib/workflows/catalog";
 import { useWorkflows, workflowStore } from "@/lib/workflows/store";
+import { workflowsApi } from "@/lib/workflows/api";
+import { workspaceModelDefaults } from "@/lib/settings/store";
 import type { TriggerType, WorkflowInput } from "@/lib/workflows/types";
 
 type WorkflowFormProps =
@@ -116,7 +118,7 @@ export function WorkflowForm(props: WorkflowFormProps) {
             : { type },
     });
 
-  const submit = () => {
+  const submit = async () => {
     setSubmitted(true);
     if (Object.keys(errors).length) {
       document.querySelector<HTMLElement>("[aria-invalid=true]")?.focus();
@@ -124,17 +126,29 @@ export function WorkflowForm(props: WorkflowFormProps) {
     }
     setSaving(true);
     const clean: WorkflowInput = { ...values, name: values.name.trim(), description: values.description.trim() };
-    window.setTimeout(() => {
+    try {
       if (workflowId) {
-        workflowStore.update(workflowId, clean);
+        await workflowsApi.update(workflowId, clean);
         toast({ title: "Workflow updated", description: `“${clean.name}” was saved.` });
         router.push("/workflows");
       } else if (previewGraph) {
-        const created = workflowStore.create(clean, previewGraph);
+        const created = await workflowsApi.create({
+          ...clean,
+          graph: previewGraph,
+          settings: workspaceModelDefaults(),
+        });
         toast({ title: "Workflow created", description: "Fine-tune the steps in the visual builder." });
         router.push(`/workflows/${created.id}/builder`);
       }
-    }, 600);
+    } catch (error) {
+      toast({
+        title: "Workflow save failed",
+        description: error instanceof Error ? error.message : "Please try again.",
+        tone: "error",
+      });
+    } finally {
+      setSaving(false);
+    }
   };
 
   const leave = () => (dirty ? setConfirmLeave(true) : router.push("/workflows"));

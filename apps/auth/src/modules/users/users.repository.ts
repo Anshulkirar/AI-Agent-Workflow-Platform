@@ -1,26 +1,26 @@
 import type { Queryable } from "@agentflow/db";
 import type { PublicUser } from "@agentflow/types";
 
-export type UserRow = { id: string; email: string; name: string; created_at: Date };
+export type UserRow = { id: string; email: string; name: string; role: "member" | "admin"; created_at: Date };
 
 // Explicit column list: `SELECT *` would eventually leak password_hash somewhere.
-const PUBLIC_COLUMNS = "id, email, name, created_at";
+const PUBLIC_COLUMNS = "id, email, name, role, created_at";
 
 export function toPublicUser(row: UserRow): PublicUser {
-  return { id: row.id, email: row.email, name: row.name, createdAt: row.created_at.toISOString() };
+  return { id: row.id, email: row.email, name: row.name, role: row.role, createdAt: row.created_at.toISOString() };
 }
 
 /** Returns null if the email is already registered (the unique index decides, so concurrent sign-ups are safe). */
 export async function insertUser(
   db: Queryable,
-  input: { email: string; name: string; passwordHash: string },
+  input: { email: string; name: string; passwordHash: string; role: "member" | "admin" },
 ): Promise<UserRow | null> {
   const { rows } = await db.query<UserRow>(
-    `INSERT INTO users (email, name, password_hash)
-     VALUES ($1, $2, $3)
+    `INSERT INTO users (email, name, password_hash, role)
+     VALUES ($1, $2, $3, $4)
      ON CONFLICT (email) DO NOTHING
      RETURNING ${PUBLIC_COLUMNS}`,
-    [input.email, input.name, input.passwordHash],
+    [input.email, input.name, input.passwordHash, input.role],
   );
   return rows[0] ?? null;
 }

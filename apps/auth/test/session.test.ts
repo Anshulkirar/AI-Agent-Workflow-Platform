@@ -73,7 +73,11 @@ describe("POST /internal/sessions/verify", () => {
     const response = await verify({ token });
 
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({ userId: expect.any(String), sessionId: expect.any(String) });
+    expect(response.json()).toEqual({
+      userId: expect.any(String),
+      sessionId: expect.any(String),
+      role: "member",
+    });
   });
 
   it("rejects an invalid token or a bad body", async () => {

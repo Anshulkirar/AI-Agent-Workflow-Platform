@@ -106,11 +106,16 @@ export class RunsRepository {
     return toRun(result.rows[0]!);
   }
 
-  async list(userId: string) {
-    const result = await this.db.query<RunRow>(
-      "SELECT * FROM execution_runs WHERE user_id = $1 ORDER BY created_at DESC LIMIT 200",
-      [userId],
-    );
+  async list(userId: string, limit = 200, before?: string) {
+    const result = before
+      ? await this.db.query<RunRow>(
+          "SELECT * FROM execution_runs WHERE user_id = $1 AND created_at < $2 ORDER BY created_at DESC LIMIT $3",
+          [userId, before, limit],
+        )
+      : await this.db.query<RunRow>(
+          "SELECT * FROM execution_runs WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2",
+          [userId, limit],
+        );
     return Promise.all(result.rows.map((row) => this.withLogs(row)));
   }
 
@@ -139,6 +144,10 @@ export class RunsRepository {
   }
 
   async cancel(userId: string, id: string) {
+    await this.db.query(
+      "UPDATE workflow_node_runs SET status='cancelled', completed_at=COALESCE(completed_at,now()),updated_at=now() WHERE run_id=$1 AND status IN ('pending','queued','running')",
+      [id],
+    );
     const result = await this.db.query<RunRow>(
       `UPDATE execution_runs SET status = 'cancelled', completed_at = COALESCE(completed_at, now()),
        duration_ms = CASE WHEN started_at IS NULL THEN 0 ELSE GREATEST(0, EXTRACT(EPOCH FROM (now() - started_at)) * 1000)::integer END, updated_at = now()

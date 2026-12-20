@@ -16,6 +16,7 @@ describe("POST /auth/register", () => {
       id: expect.any(String),
       email: "ada@example.com",
       name: "Ada Lovelace",
+      role: "member",
       createdAt: expect.any(String),
     });
     expect(response.body).not.toMatch(/hash|password/i);

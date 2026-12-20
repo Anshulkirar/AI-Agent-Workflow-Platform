@@ -9,6 +9,7 @@ import { registerOriginCheck } from "./plugins/origin-check.js";
 import { registerRateLimit } from "./plugins/rate-limit.js";
 import { registerRequireSession } from "./plugins/require-session.js";
 import { registerServiceProxy } from "./plugins/service-proxy.js";
+import { registerMetrics } from "./plugins/metrics.js";
 import { serviceRoutes, type ServiceRoute } from "./services.js";
 
 export type AppDeps = {
@@ -47,6 +48,7 @@ export function buildApp({
   registerOriginCheck(app, config.WEB_ORIGINS);
   registerRequireSession(app, config.AUTH_SERVICE_URL);
   registerRateLimit(app, config, redis);
+  registerMetrics(app, redis);
 
   app.register(async (scope) => registerHealthRoutes(scope, services));
   for (const service of services)

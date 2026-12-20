@@ -15,6 +15,10 @@ export const internalRoutes: FastifyPluginAsync<{ auth: AuthService }> = async (
     const { token } = verifySchema.parse(request.body);
     const current = await auth.authenticate(token);
     if (!current) throw unauthenticated();
-    return { userId: current.user.id, sessionId: current.sessionId } satisfies SessionVerification;
+    return {
+      userId: current.user.id,
+      sessionId: current.sessionId,
+      role: current.user.role,
+    } satisfies SessionVerification;
   });
 };

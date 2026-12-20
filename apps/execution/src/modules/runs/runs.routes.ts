@@ -54,9 +54,13 @@ export function runsRoutes(
     return reply.code(201).send(run);
   });
 
-  app.get("/runs", async (request) =>
-    repository.list(String(request.headers["x-user-id"])),
-  );
+  app.get("/runs", async (request) => {
+    const query = z.object({
+      limit: z.coerce.number().int().min(1).max(200).default(200),
+      before: z.string().datetime().optional(),
+    }).parse(request.query);
+    return repository.list(String(request.headers["x-user-id"]), query.limit, query.before);
+  });
 
   app.get("/runs/:id/nodes", async (request) => {
     const { id } = ids.parse(request.params);

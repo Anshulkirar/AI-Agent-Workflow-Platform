@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
@@ -81,7 +81,8 @@ export function sourcesRoutes(app: FastifyInstance, repository: SourcesRepositor
   app.delete("/knowledge/:id", async (request, reply) => {
     const { id } = ids.parse(request.params);
     await assertOwned(repository, id, String(request.headers["x-user-id"]));
-    await repository.remove(String(request.headers["x-user-id"]), id);
+    const storagePath = await repository.remove(String(request.headers["x-user-id"]), id);
+    if (storagePath) await rm(storagePath, { force: true });
     return reply.code(204).send();
   });
   app.post("/knowledge/:id/retry", async (request) => {
