@@ -5,4 +5,5 @@
 **/*.tsbuildinfo
 .git
 .env
+backups
 out

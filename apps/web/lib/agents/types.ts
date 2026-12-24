@@ -34,6 +34,8 @@ export type ModelSettings = {
   streaming: boolean;
   memory: boolean;
   responseFormat: ResponseFormat;
+  /** Knowledge passages per run; the server's default when unset. */
+  retrievalTopK?: number;
 };
 
 export type WorkflowNodeKind =
@@ -78,6 +80,8 @@ export type Workflow = {
 };
 
 export type Agent = {
+  /** Set by the server on items it stores. */
+  ownerId?: string;
   id: string;
   name: string;
   description: string;

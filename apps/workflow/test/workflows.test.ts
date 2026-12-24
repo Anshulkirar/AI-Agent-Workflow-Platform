@@ -1,14 +1,12 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import type { FastifyInstance, LightMyRequestResponse } from "fastify";
-import type { Pool } from "@agentflow/db";
+import type { FastifyInstance } from "fastify";
 import { graph, headers, setupTestApp, workflow } from "./helpers.js";
 
 let app: FastifyInstance;
-let db: Pool;
 let reset: () => Promise<unknown>;
 let close: () => Promise<void>;
 beforeAll(async () => {
-  ({ app, db, reset, close } = await setupTestApp());
+  ({ app, reset, close } = await setupTestApp());
 });
 beforeEach(async () => {
   await reset();
@@ -65,7 +63,7 @@ describe("workflow CRUD", () => {
       url: `/workflows/${id}`,
       headers: headers("22222222-2222-4222-8222-222222222222"),
     });
-    expect(denied.statusCode).toBe(403);
+    expect(denied.statusCode).toBe(404);
     const missing = await app.inject({ url: `/workflows/${id}` });
     expect(missing.statusCode).toBe(401);
   });

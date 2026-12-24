@@ -21,6 +21,7 @@ export function formatDateTime(iso: string) {
 }
 
 export const runStatusMeta: Record<RunStatus, { label: string; badge: string; dot: string }> = {
+  queued: { label: "Queued", badge: "bg-muted text-muted-foreground", dot: "bg-subtle-foreground" },
   running: { label: "Running", badge: "bg-primary-soft text-primary-soft-foreground", dot: "bg-primary" },
   success: { label: "Success", badge: "bg-success-soft text-success", dot: "bg-success" },
   failed: { label: "Failed", badge: "bg-danger-soft text-danger", dot: "bg-danger" },

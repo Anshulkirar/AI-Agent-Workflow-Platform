@@ -13,7 +13,7 @@ import { useHydrated } from "@/components/ui/use-hydrated";
 import { cn } from "@/lib/cn";
 import { makeId } from "@/lib/create-store";
 import { formatCompact, formatDate } from "@/lib/format";
-import { apiKeySecret } from "@/lib/settings/totp";
+import { apiKeySecret } from "@/lib/settings/api-key";
 import { apiKeyStore, audit, profileStore, useApiKeys } from "@/lib/settings/store";
 import type { ApiKey, ApiScope } from "@/lib/settings/types";
 import { toast } from "@/lib/toast";

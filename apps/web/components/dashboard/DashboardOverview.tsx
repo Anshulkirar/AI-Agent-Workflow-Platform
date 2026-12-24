@@ -5,6 +5,8 @@ import { useEffect, useState } from "react";
 import { Bot, CircleCheck, CirclePlay, Plus, Workflow } from "lucide-react";
 import { buttonVariants } from "@/components/ui/button";
 import { ProfileFirstName } from "@/components/settings/ProfileName";
+import { usePermissions } from "@/lib/organizations/permissions";
+import { tenantHeaders } from "@/lib/organizations/tenant";
 
 type ApiAgent = { id: string; name: string; runs?: number; successRate?: number };
 type ApiRun = {
@@ -24,12 +26,13 @@ type DashboardData = {
 };
 
 async function apiGet(path: string) {
-  const response = await fetch(`/api/v1/${path}`, { credentials: "include", cache: "no-store" });
+  const response = await fetch(`/api/v1/${path}`, { credentials: "include", cache: "no-store", headers: tenantHeaders() });
   if (!response.ok) throw new Error(`${path} returned ${response.status}`);
   return response.json();
 }
 
 export default function DashboardOverview() {
+  const { can } = usePermissions();
   const [data, setData] = useState<DashboardData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -75,9 +78,11 @@ export default function DashboardOverview() {
           </h1>
           <p className="mt-1.5 text-sm text-muted-foreground">Your workspace activity from live services.</p>
         </div>
-        <Link href="/agents/new" className={buttonVariants({ className: "self-start sm:self-auto" })}>
-          <Plus size={16} /> Create Agent
-        </Link>
+        {can("agents:write") && (
+          <Link href="/agents/new" className={buttonVariants({ className: "self-start sm:self-auto" })}>
+            <Plus size={16} /> Create Agent
+          </Link>
+        )}
       </section>
 
       {loading && <div className="rounded-2xl border border-border bg-card p-6 text-sm text-muted-foreground">Loading live dashboard…</div>}

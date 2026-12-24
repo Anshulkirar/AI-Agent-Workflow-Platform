@@ -6,7 +6,7 @@ import { ThemeSwitcher } from "@/components/theme/ThemeSwitcher";
 import { Field, Select, inputClass } from "@/components/ui/Field";
 import { useHydrated } from "@/components/ui/use-hydrated";
 import { cn } from "@/lib/cn";
-import { CURRENT_MEMBER_ID, audit, memberStore, profileStore, useProfile } from "@/lib/settings/store";
+import { audit, profileStore, useProfile } from "@/lib/settings/store";
 import type { AvatarColor, Profile } from "@/lib/settings/types";
 import { toast } from "@/lib/toast";
 import { DemoNote, SaveBar, Section, SettingsHeader, UserAvatar, avatarGradients, useDraft } from "./SettingsKit";
@@ -67,7 +67,6 @@ export function ProfileSettings() {
     const next = { ...draft, name: draft.name.trim(), email: draft.email.trim(), title: draft.title.trim() };
     const emailChanged = next.email !== profile.email;
     profileStore.write(next);
-    memberStore.update(CURRENT_MEMBER_ID, { name: next.name, email: next.email, avatarColor: next.avatarColor });
     audit("account", emailChanged ? "Changed email address" : "Updated profile", emailChanged ? next.email : undefined);
     setSubmitted(false);
     toast({

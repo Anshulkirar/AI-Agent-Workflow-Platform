@@ -25,7 +25,7 @@ import {
   workflowTemplates,
   type WorkflowTemplateId,
 } from "@/lib/workflows/catalog";
-import { useWorkflows, workflowStore } from "@/lib/workflows/store";
+import { useWorkflows } from "@/lib/workflows/store";
 import { workflowsApi } from "@/lib/workflows/api";
 import { workspaceModelDefaults } from "@/lib/settings/store";
 import type { TriggerType, WorkflowInput } from "@/lib/workflows/types";

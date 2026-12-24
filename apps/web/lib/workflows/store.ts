@@ -5,7 +5,7 @@ import { workspaceModelDefaults } from "@/lib/settings/store";
 import { workflowsApi } from "./api";
 import type { WorkflowInput, WorkflowRecord } from "./types";
 
-const collection = createCollectionStore<WorkflowRecord>({ key: "agentflow-workflows-v1", seed: [] });
+const collection = createCollectionStore<WorkflowRecord>({ key: "agentflow-workflows-v1", seed: [], scoped: true });
 
 export function useWorkflows() {
   const items = collection.useAll();

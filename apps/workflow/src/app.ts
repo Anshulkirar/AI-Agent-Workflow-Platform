@@ -1,31 +1,44 @@
+import { observabilityOptions, registerObservability } from "@agentflow/observability";
 import type { Pool } from "@agentflow/db";
+import {
+  createEntitlementsResolver,
+  createMembershipResolver,
+  type ResolveEntitlements,
+  registerTenancy,
+  type ResolveMembership,
+  registerSecurityHeaders,
+} from "@agentflow/tenancy";
 import Fastify, { type FastifyInstance } from "fastify";
-import { z } from "zod";
 import type { Config } from "./config.js";
 import { registerErrorHandling } from "./errors.js";
 import { WorkflowsRepository } from "./modules/workflows/workflows.repository.js";
 import { workflowsRoutes } from "./modules/workflows/workflows.routes.js";
 
-export type AppDeps = { config: Config; db: Pool };
-export function buildApp({ config, db }: AppDeps): FastifyInstance {
+export type AppDeps = {
+  config: Config;
+  db: Pool;
+  /** Defaults to asking the auth service; tests pass a fake. */
+  resolveMembership?: ResolveMembership;
+  /** Defaults to asking the auth service; tests pass a fake. */
+  resolveEntitlements?: ResolveEntitlements;
+};
+export function buildApp({
+  config,
+  db,
+  resolveMembership = createMembershipResolver(config.AUTH_SERVICE_URL, config.INTERNAL_API_TOKEN),
+  resolveEntitlements = createEntitlementsResolver(config.AUTH_SERVICE_URL, config.INTERNAL_API_TOKEN),
+}: AppDeps): FastifyInstance {
   const app = Fastify({
-    logger: { level: config.LOG_LEVEL },
+    ...observabilityOptions("workflow", config.LOG_LEVEL),
     trustProxy: true,
-    requestIdHeader: "x-request-id",
     bodyLimit: 256 * 1024,
   });
+  registerObservability(app);
+  registerSecurityHeaders(app, { production: config.NODE_ENV === "production" });
   registerErrorHandling(app);
+  registerTenancy(app, resolveMembership, config.INTERNAL_API_TOKEN);
   const repository = new WorkflowsRepository(db);
-  workflowsRoutes(app, repository);
-  app.get("/internal/workflows/:id/owner", async (request, reply) => {
-    const { id } = z.object({ id: z.uuid() }).parse(request.params);
-    const owner = await repository.findOwner(id);
-    if (!owner)
-      return reply
-        .code(404)
-        .send({ error: { code: "NOT_FOUND", message: "Workflow not found." } });
-    return { userId: owner };
-  });
+  workflowsRoutes(app, repository, resolveEntitlements);
   app.get("/health", async (_request, reply) => {
     try {
       await db.query("SELECT 1");

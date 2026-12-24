@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { activeWorkspaceId } from "@/lib/organizations/tenant";
 
 type Options<T> = {
   /** localStorage key. */
@@ -9,21 +10,31 @@ type Options<T> = {
   hydrate?: (items: T[]) => T[];
   /** Cap on persisted items (oldest dropped). */
   limit?: number;
+  /** Data that belongs to a workspace: stored separately for each one. */
+  scoped?: boolean;
 };
+
+/** One storage key per workspace, so switching can never show another tenant's cached data. */
+function storageKey(key: string, scoped: boolean) {
+  return scoped ? `${key}:${activeWorkspaceId() ?? "none"}` : key;
+}
 
 /**
  * Frontend-only collection store: in-memory state persisted to localStorage,
  * shared by every component via useSyncExternalStore and synced across tabs.
  * Swap `read`/`write` for API calls once a backend exists.
  */
-export function createCollectionStore<T extends { id: string }>({ key, seed, hydrate, limit }: Options<T>) {
+export function createCollectionStore<T extends { id: string }>({ key, seed, hydrate, limit, scoped = false }: Options<T>) {
   let cache: T[] | null = null;
+  let cacheKey = "";
   const listeners = new Set<() => void>();
 
   function read(): T[] {
-    if (cache) return cache;
+    const current = storageKey(key, scoped);
+    if (cache && cacheKey === current) return cache;
+    cacheKey = current;
     try {
-      const raw = window.localStorage.getItem(key);
+      const raw = window.localStorage.getItem(current);
       const parsed: unknown = raw ? JSON.parse(raw) : null;
       const items = Array.isArray(parsed) ? (parsed as T[]) : seed;
       cache = hydrate ? hydrate(items) : items;
@@ -35,8 +46,9 @@ export function createCollectionStore<T extends { id: string }>({ key, seed, hyd
 
   function write(next: T[]) {
     cache = limit ? next.slice(0, limit) : next;
+    cacheKey = storageKey(key, scoped);
     try {
-      window.localStorage.setItem(key, JSON.stringify(cache));
+      window.localStorage.setItem(cacheKey, JSON.stringify(cache));
     } catch {
       // Storage full or unavailable — keep the in-memory state.
     }
@@ -46,7 +58,7 @@ export function createCollectionStore<T extends { id: string }>({ key, seed, hyd
   function subscribe(listener: () => void) {
     listeners.add(listener);
     const onStorage = (event: StorageEvent) => {
-      if (event.key === key || event.key === null) {
+      if (event.key === storageKey(key, scoped) || event.key === null) {
         cache = null;
         listener();
       }
@@ -96,15 +108,18 @@ export function createCollectionStore<T extends { id: string }>({ key, seed, hyd
  * sync behavior as collections. Stored values are merged over the seed so new
  * fields get defaults after an upgrade.
  */
-export function createValueStore<T extends object>({ key, seed }: { key: string; seed: T }) {
+export function createValueStore<T extends object>({ key, seed, scoped = false }: { key: string; seed: T; scoped?: boolean }) {
   let cache: T | null = null;
+  let cacheKey = "";
   const listeners = new Set<() => void>();
 
   function read(): T {
-    if (cache) return cache;
     if (typeof window === "undefined") return seed;
+    const current = storageKey(key, scoped);
+    if (cache && cacheKey === current) return cache;
+    cacheKey = current;
     try {
-      const raw = window.localStorage.getItem(key);
+      const raw = window.localStorage.getItem(current);
       const parsed: unknown = raw ? JSON.parse(raw) : null;
       cache = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? { ...seed, ...(parsed as Partial<T>) } : seed;
     } catch {
@@ -115,8 +130,9 @@ export function createValueStore<T extends object>({ key, seed }: { key: string;
 
   function write(next: T) {
     cache = next;
+    cacheKey = storageKey(key, scoped);
     try {
-      window.localStorage.setItem(key, JSON.stringify(next));
+      window.localStorage.setItem(cacheKey, JSON.stringify(next));
     } catch {
       // Storage full or unavailable — keep the in-memory state.
     }
@@ -126,7 +142,7 @@ export function createValueStore<T extends object>({ key, seed }: { key: string;
   function subscribe(listener: () => void) {
     listeners.add(listener);
     const onStorage = (event: StorageEvent) => {
-      if (event.key === key || event.key === null) {
+      if (event.key === storageKey(key, scoped) || event.key === null) {
         cache = null;
         listener();
       }

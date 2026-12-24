@@ -1,0 +1,23 @@
+# The only public entry point. Caddy gets and renews the certificate for DOMAIN by itself and
+# redirects every HTTP request to HTTPS.
+{
+	email {$ACME_EMAIL}
+}
+
+{$DOMAIN} {
+	encode zstd gzip
+
+	# API: the gateway serves /v1/*, so the /api prefix is removed first.
+	handle_path /api/* {
+		reverse_proxy api:4000
+	}
+
+	# Everything else is the Next.js app.
+	handle {
+		reverse_proxy web:3000
+	}
+}
+
+# Caddy trusts no upstream proxy by default: it replaces any X-Forwarded-For a client sends with
+# the address it actually connected from. If you put a CDN or load balancer in front, list its
+# ranges in `servers { trusted_proxies static ... }` above, or every user looks like that proxy.

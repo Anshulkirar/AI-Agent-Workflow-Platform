@@ -13,16 +13,9 @@ export class AppError extends Error {
     this.name = "AppError";
   }
 }
-export const unauthenticated = () =>
-  new AppError(
-    401,
-    "UNAUTHENTICATED",
-    "A valid authenticated user identity is required.",
-  );
+export const forbidden = (message: string) => new AppError(403, "FORBIDDEN", message);
 export const notFound = (resource = "Resource") =>
   new AppError(404, "NOT_FOUND", `${resource} not found.`);
-export const forbidden = () =>
-  new AppError(403, "FORBIDDEN", "You do not own this workflow.");
 
 const toBody = (
   code: ErrorCode,

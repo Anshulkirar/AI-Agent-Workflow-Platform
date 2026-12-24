@@ -6,8 +6,6 @@ import { buttonVariants } from "@/components/ui/button";
 import { cn } from "@/lib/cn";
 import { initials } from "@/lib/settings/store";
 import type { AvatarColor } from "@/lib/settings/types";
-import type { Meter } from "@/lib/settings/usage";
-import { meterPercent } from "@/lib/settings/usage";
 
 export function SettingsHeader({ title, description, actions }: { title: string; description: ReactNode; actions?: ReactNode }) {
   return (
@@ -148,43 +146,5 @@ export function UserAvatar({
     >
       {initials(name, email)}
     </span>
-  );
-}
-
-/** Usage bar that turns amber at 80% and red at 100%. */
-export function UsageMeter({
-  label,
-  meter,
-  format,
-  hint,
-}: {
-  label: string;
-  meter: Meter;
-  format: (value: number) => string;
-  hint?: ReactNode;
-}) {
-  const percent = meterPercent(meter);
-  const tone = meter.limit === null ? "bg-primary" : percent >= 100 ? "bg-danger" : percent >= 80 ? "bg-amber-500" : "bg-primary";
-  return (
-    <div>
-      <div className="mb-1.5 flex items-baseline justify-between gap-3 text-sm">
-        <span className="font-medium">{label}</span>
-        <span className="tabular-nums text-muted-foreground">
-          <span className="font-semibold text-foreground">{format(meter.used)}</span>
-          {meter.limit === null ? " · Unlimited" : ` of ${format(meter.limit)}`}
-        </span>
-      </div>
-      <div
-        className="h-2 overflow-hidden rounded-full bg-muted"
-        role="meter"
-        aria-label={label}
-        aria-valuemin={0}
-        aria-valuemax={meter.limit ?? undefined}
-        aria-valuenow={Math.round(meter.used * 100) / 100}
-      >
-        <div className={cn("h-full origin-left rounded-full animate-grow-x", tone)} style={{ width: meter.limit === null ? "100%" : `${Math.max(percent, 1.5)}%`, opacity: meter.limit === null ? 0.25 : 1 }} />
-      </div>
-      {hint && <p className="mt-1.5 text-xs text-muted-foreground">{hint}</p>}
-    </div>
   );
 }

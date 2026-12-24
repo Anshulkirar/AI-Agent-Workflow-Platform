@@ -9,7 +9,9 @@ import { MarkdownLite } from "@/components/ui/MarkdownLite";
 import { modelName } from "@/lib/agents/catalog";
 import { cn } from "@/lib/cn";
 import { formatDateTime, formatDuration, triggerLabels } from "@/lib/runs/format";
-import type { Run } from "@/lib/runs/types";
+import { estimateCost, formatCost } from "@/lib/runs/pricing";
+import { isActive } from "@/lib/runs/store";
+import type { Citation, Run } from "@/lib/runs/types";
 import { ExecutionTimeline } from "./ExecutionTimeline";
 import { StepStatusIcon, sourceHref, useSourceExists } from "./RunVisuals";
 
@@ -37,8 +39,8 @@ function Stat({ icon: Icon, label, value, hint }: { icon: typeof Clock3; label: 
 }
 
 export function RunOverview({ run, elapsedMs, onSelectStep, onTab, onRerun }: OverviewProps) {
-  const running = run.status === "running";
-  const tokens = running ? run.steps.reduce((sum, step) => sum + step.tokens, 0) : run.promptTokens + run.completionTokens;
+  const running = isActive(run);
+  const tokens = run.promptTokens + run.completionTokens;
   const failedStep = run.steps.find((step) => step.status === "failed");
   const sourceExists = useSourceExists(run.source);
 
@@ -70,8 +72,9 @@ export function RunOverview({ run, elapsedMs, onSelectStep, onTab, onRerun }: Ov
         </div>
       )}
 
-      <section aria-label="Run summary" className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <Stat icon={CalendarClock} label="Started at" value={formatDateTime(run.startedAt)} />
+      <section aria-label="Run summary" className="grid grid-cols-2 gap-3 lg:grid-cols-3 2xl:grid-cols-6">
+        <Stat icon={Clock3} label="Queued at" value={formatDateTime(run.queuedAt ?? run.startedAt)} />
+        <Stat icon={CalendarClock} label="Started at" value={run.status === "queued" ? "Not started" : formatDateTime(run.startedAt)} />
         <Stat
           icon={Flag}
           label="Completed at"
@@ -87,8 +90,9 @@ export function RunOverview({ run, elapsedMs, onSelectStep, onTab, onRerun }: Ov
           icon={Coins}
           label="Tokens used"
           value={tokens.toLocaleString("en-US")}
-          hint={running ? "Counting…" : `${run.promptTokens.toLocaleString("en-US")} prompt · ${run.completionTokens.toLocaleString("en-US")} completion`}
+          hint={`${run.promptTokens.toLocaleString("en-US")} prompt · ${run.completionTokens.toLocaleString("en-US")} completion`}
         />
+        <Stat icon={Coins} label="Estimated cost" value={formatCost(estimateCost(run.model, run.promptTokens, run.completionTokens))} hint="At list prices" />
       </section>
 
       <div className="grid gap-6 xl:grid-cols-[1.4fr_1fr]">
@@ -124,6 +128,8 @@ export function RunOverview({ run, elapsedMs, onSelectStep, onTab, onRerun }: Ov
               </p>
             )}
           </Card>
+
+          {run.citations && <SourcesCard citations={run.citations} />}
         </div>
 
         <Card className="h-fit">
@@ -191,7 +197,7 @@ export function RunOverview({ run, elapsedMs, onSelectStep, onTab, onRerun }: Ov
               ),
             ],
             ["Trigger", triggerLabels[run.trigger]],
-            ["Model", modelName(run.model)],
+            ["Model", run.model ? modelName(run.model) : "—"],
             ...(run.rerunOf
               ? [["Rerun of", <Link key="rerun" href={`/runs/${run.rerunOf}`} className="font-mono text-primary hover:underline">{run.rerunOf}</Link>]]
               : []),
@@ -204,5 +210,30 @@ export function RunOverview({ run, elapsedMs, onSelectStep, onTab, onRerun }: Ov
         </dl>
       </Card>
     </div>
+  );
+}
+
+/** The passages the answer was given, cited ones first. */
+function SourcesCard({ citations }: { citations: Citation[] }) {
+  const ordered = [...citations].sort((a, b) => Number(b.cited) - Number(a.cited) || a.marker - b.marker);
+  return (
+    <Card>
+      <CardHeader title="Sources" subtitle={`${citations.filter((item) => item.cited).length} cited of ${citations.length} retrieved`} />
+      <ol className="space-y-2">
+        {ordered.map((item) => (
+          <li key={item.marker} className={cn("rounded-xl border border-border p-3", !item.cited && "opacity-60")}>
+            <p className="flex items-center gap-2 text-sm font-semibold">
+              <span className="rounded-md bg-muted px-1.5 text-xs tabular-nums">[{item.marker}]</span>
+              <span className="min-w-0 truncate">{item.sourceName}</span>
+              <span className="ml-auto shrink-0 text-[11px] font-medium text-muted-foreground">{item.cited ? "Cited" : "Not cited"}</span>
+            </p>
+            <p className="mt-1 line-clamp-2 text-xs leading-5 text-muted-foreground">{item.snippet}</p>
+            <p className="mt-1 break-all text-[11px] text-subtle-foreground">
+              Chunk {item.chunkIndex + 1} · Source {item.sourceId}
+            </p>
+          </li>
+        ))}
+      </ol>
+    </Card>
   );
 }

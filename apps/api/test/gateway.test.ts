@@ -10,6 +10,7 @@ import type { ServiceRoute } from "../src/services.js";
 let upstream: FastifyInstance;
 let upstreamUrl: string;
 let thingsCalls = 0;
+let usageCharges = 0;
 
 const echo = (request: { url: string; headers: Record<string, unknown>; body?: unknown }) => ({
   path: request.url,
@@ -18,6 +19,7 @@ const echo = (request: { url: string; headers: Record<string, unknown>; body?: u
   requestId: request.headers["x-request-id"],
   userId: request.headers["x-user-id"] ?? null,
   sessionId: request.headers["x-session-id"] ?? null,
+  internalToken: request.headers["x-internal-token"] ?? null,
   cookie: request.headers.cookie ?? null,
 });
 
@@ -29,7 +31,7 @@ function servicesAt(url: string): ServiceRoute[] {
 }
 
 function gateway(env: Record<string, string> = {}, url = upstreamUrl) {
-  const config = loadConfig({ LOG_LEVEL: "silent", AUTH_SERVICE_URL: url, ...env });
+  const config = loadConfig({ INTERNAL_API_TOKEN: "test-internal-token-of-at-least-32-characters", LOG_LEVEL: "silent", AUTH_SERVICE_URL: url, ...env });
   return buildApp({ config, services: servicesAt(url) });
 }
 
@@ -53,12 +55,18 @@ beforeAll(async () => {
     reply.header("set-cookie", "af_session=abc; HttpOnly; Path=/").send(echo(request)),
   );
   upstream.post<{ Body: { token: string } }>("/internal/sessions/verify", async (request, reply) =>
-    request.body.token === "good-token"
+    request.headers["x-internal-token"] !== "test-internal-token-of-at-least-32-characters"
+      ? reply.code(401).send({ error: { code: "INTERNAL_AUTH_FAILED", message: "no" } })
+      : request.body.token === "good-token"
       ? { userId: "user-1", sessionId: "session-1", role: "member" }
       : request.body.token === "good-admin-token"
         ? { userId: "admin-1", sessionId: "admin-session-1", role: "admin" }
         : reply.code(401).send({ error: { code: "UNAUTHENTICATED", message: "no" } }),
   );
+  upstream.post("/internal/usage/deduct", async () => {
+    usageCharges++;
+    return {};
+  });
   upstream.get("/things/slow", async () => {
     await sleep(1_000);
     return {};
@@ -82,6 +90,19 @@ afterAll(async () => {
   await upstream.close();
 });
 
+describe("metering", () => {
+  it("charges nothing for an ordinary signed-in request", async () => {
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/things/x",
+      headers: { cookie: "af_session=good-token", "x-organization-id": "11111111-1111-4111-8111-111111111111" },
+      payload: {},
+    });
+    expect(response.statusCode).toBe(200);
+    expect(usageCharges).toBe(0);
+  });
+});
+
 describe("health checks", () => {
   it("keeps / and /health as liveness checks", async () => {
     expect((await app.inject("/")).body).toBe("API Server is running!");
@@ -101,6 +122,20 @@ describe("health checks", () => {
 
     expect(response.statusCode).toBe(503);
     expect(response.json()).toEqual({ status: "degraded", services: { auth: "unreachable", things: "unreachable" } });
+  });
+});
+
+describe("internal API token", () => {
+  it("never forwards a client's x-internal-token", async () => {
+    const response = await app.inject({ method: "POST", url: "/v1/auth/login", headers: { "x-internal-token": "forged" }, payload: {} });
+    expect(response.json().internalToken).toBeNull();
+  });
+
+  it("answers 503, not a sign-out, when the auth service rejects the gateway's token", async () => {
+    const misconfigured = gateway({ INTERNAL_API_TOKEN: "another-token-of-at-least-32-characters" });
+    const response = await misconfigured.inject({ url: "/v1/things/1", cookies: { af_session: "good-token" } });
+    await misconfigured.close();
+    expect(response.statusCode).toBe(503);
   });
 });
 

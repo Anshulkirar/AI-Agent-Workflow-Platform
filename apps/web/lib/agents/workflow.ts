@@ -11,7 +11,8 @@ export function nodeId(prefix: string) {
 
 /** Builds the starter workflow shown when an agent has none saved yet. */
 export function createDefaultWorkflow(agent: Pick<Agent, "name" | "tools" | "settings" | "instructions">): Workflow {
-  const toolIds = agent.tools.slice(0, 4);
+  // Only catalog tools have canvas nodes; connected tools are referenced by id.
+  const toolIds = agent.tools.filter((id) => toolsById.has(id)).slice(0, 4);
   const centerX = 0;
   const node = (id: string, x: number, y: number, data: Omit<WorkflowNodeData, "config"> & { config?: WorkflowNodeData["config"] }): StoredNode => ({
     id,

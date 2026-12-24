@@ -1,6 +1,6 @@
 "use client";
 
-import { useDeferredValue, useEffect, useMemo, useState } from "react";
+import { useDeferredValue, useMemo, useState } from "react";
 import { Boxes, Database, Eye, FileStack, HardDrive, Layers, LoaderCircle, Plus, RefreshCw, RotateCcw, SearchX, Trash2 } from "lucide-react";
 import { buttonVariants } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
@@ -8,15 +8,16 @@ import { DropdownMenu } from "@/components/ui/DropdownMenu";
 import { Select } from "@/components/ui/Field";
 import { EmptyState, FilterTabs, SearchInput, StatTile } from "@/components/ui/PageKit";
 import { RelativeTime } from "@/components/ui/RelativeTime";
+import { usePermissions } from "@/lib/organizations/permissions";
 import { knowledgeSources } from "@/lib/agents/catalog";
 import { useAgents } from "@/lib/agents/store";
 import { cn } from "@/lib/cn";
 import { formatCompact } from "@/lib/format";
 import { fileKinds, formatBytes } from "@/lib/knowledge/files";
-import { cancelIngest, ingest, resumePending, resync, retry } from "@/lib/knowledge/ingest";
-import { knowledgeStore, useKnowledgeDocs } from "@/lib/knowledge/store";
+import { knowledgeStore, reloadKnowledge, useKnowledgeList } from "@/lib/knowledge/store";
 import type { FileKind, KnowledgeDoc, ProcessingStatus, SourceType } from "@/lib/knowledge/types";
 import { toast } from "@/lib/toast";
+import { useCurrentPlan } from "@/lib/use-current-plan";
 import { AddSourceDialog } from "./AddSourceDialog";
 import { DocPreviewSheet } from "./DocPreviewSheet";
 import { DocStatus, SourceIcon, sourceLabel } from "./KnowledgeVisuals";
@@ -45,7 +46,10 @@ function Snippet({ text, term }: { text: string; term: string }) {
 }
 
 export function KnowledgePage({ initialCollection }: { initialCollection?: string }) {
-  const docs = useKnowledgeDocs();
+  const plan = useCurrentPlan();
+  const storageGb = plan?.entitlements.knowledge_gb;
+  const storageHint = storageGb === undefined ? undefined : storageGb < 0 ? "no storage limit" : `of ${storageGb} GB on the ${plan!.planName} plan`;
+  const { items: docs, status: loadStatus, error: loadError } = useKnowledgeList();
   const agents = useAgents();
   const [collection, setCollectionState] = useState<string>(
     initialCollection && knowledgeSources.some((item) => item.id === initialCollection) ? initialCollection : "all",
@@ -60,11 +64,9 @@ export function KnowledgePage({ initialCollection }: { initialCollection?: strin
   const [addOpen, setAddOpen] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<KnowledgeDoc | null>(null);
   const [deleteOpen, setDeleteOpen] = useState(false);
-
-  // Continue any processing that was in flight (simulation lives in memory).
-  useEffect(() => {
-    resumePending();
-  }, []);
+  const { can, canOn } = usePermissions();
+  const canAdd = can("knowledge:write");
+  const canChange = (doc: KnowledgeDoc) => canAdd && canOn(doc.ownerId, "knowledge:manage_any");
 
   const setCollection = (next: string) => {
     setCollectionState(next);
@@ -90,7 +92,7 @@ export function KnowledgePage({ initialCollection }: { initialCollection?: strin
   const visible = scoped
     .filter((doc) => status === "all" || (status === "processing" ? inProgress(doc.status) : doc.status === status))
     .sort((a, b) => (sort === "name" ? a.name.localeCompare(b.name) : sort === "size" ? b.sizeBytes - a.sizeBytes : b.createdAt.localeCompare(a.createdAt)));
-  const failedVisible = visible.filter((doc) => doc.status === "failed");
+  const failedVisible = visible.filter((doc) => doc.status === "failed" && canChange(doc));
 
   const totals = {
     ready: inCollection.filter((doc) => doc.status === "ready").length,
@@ -103,14 +105,14 @@ export function KnowledgePage({ initialCollection }: { initialCollection?: strin
   const preview = previewId ? (docs.find((doc) => doc.id === previewId) ?? null) : null;
   const filtersActive = Boolean(term) || type !== "all" || kind !== "all" || status !== "all";
 
-  const handleRetry = (doc: KnowledgeDoc) => {
-    retry(doc.id);
-    toast({ tone: "info", title: `Retrying ${doc.name}`, description: doc.failMode === "permanent" ? "This error usually needs the source fixed first." : "Processing restarted." });
-  };
+  const failed = (title: string) => (error: unknown) =>
+    toast({ tone: "error", title, description: error instanceof Error ? error.message : "Request failed." });
 
-  const handleResync = (doc: KnowledgeDoc) => {
-    resync(doc.id);
-    toast({ tone: "info", title: `Re-syncing ${doc.name}`, description: "Crawling the latest version of the site." });
+  const handleRetry = (doc: KnowledgeDoc) => {
+    knowledgeStore.retry(doc.id).then(
+      () => toast({ tone: "info", title: `Processing ${doc.name} again` }),
+      failed(`Couldn't retry ${doc.name}`),
+    );
   };
 
   const requestDelete = (doc: KnowledgeDoc) => {
@@ -125,10 +127,12 @@ export function KnowledgePage({ initialCollection }: { initialCollection?: strin
           <h1 className="text-2xl font-bold tracking-tight sm:text-[28px]">Knowledge</h1>
           <p className="mt-1.5 text-sm text-muted-foreground">Documents, websites and notes your agents can search and cite.</p>
         </div>
-        <button type="button" onClick={() => setAddOpen(true)} className={buttonVariants({ className: "self-start sm:self-auto" })}>
-          <Plus size={16} />
-          Add source
-        </button>
+        {canAdd && (
+          <button type="button" onClick={() => setAddOpen(true)} className={buttonVariants({ className: "self-start sm:self-auto" })}>
+            <Plus size={16} />
+            Add source
+          </button>
+        )}
       </header>
 
       <section aria-label="Knowledge statistics" className="grid grid-cols-2 gap-3 lg:grid-cols-4">
@@ -146,7 +150,7 @@ export function KnowledgePage({ initialCollection }: { initialCollection?: strin
           tone="bg-sky-500/10 text-sky-600 dark:text-sky-400"
         />
         <StatTile index={2} label="Indexed chunks" value={formatCompact(totals.chunks)} hint={`${formatCompact(totals.tokens)} tokens`} icon={Layers} tone="bg-emerald-500/10 text-emerald-600 dark:text-emerald-400" />
-        <StatTile index={3} label="Storage used" value={formatBytes(totals.bytes)} hint="of 5 GB on the Free plan" icon={HardDrive} tone="bg-amber-500/10 text-amber-600 dark:text-amber-400" />
+        <StatTile index={3} label="Storage used" value={formatBytes(totals.bytes)} hint={storageHint} icon={HardDrive} tone="bg-amber-500/10 text-amber-600 dark:text-amber-400" />
       </section>
 
       <div className="grid gap-6 lg:grid-cols-[240px_1fr]">
@@ -156,7 +160,7 @@ export function KnowledgePage({ initialCollection }: { initialCollection?: strin
           <ul className="-mx-1 flex gap-1 overflow-x-auto px-1 pb-1 lg:mx-0 lg:flex-col lg:overflow-visible lg:px-0 lg:pb-0">
             {[{ id: "all", name: "All sources", description: "" }, ...knowledgeSources].map((item) => {
               const count = item.id === "all" ? docs.length : docs.filter((doc) => doc.collectionId === item.id).length;
-              const agentCount = agents.filter((agent) => agent.knowledge.includes(item.id)).length;
+              const agentCount = agents.filter((agent) => docs.some((doc) => doc.collectionId === item.id && agent.knowledge.includes(doc.id))).length;
               const active = collection === item.id;
               return (
                 <li key={item.id} className="shrink-0">
@@ -229,8 +233,7 @@ export function KnowledgePage({ initialCollection }: { initialCollection?: strin
               <button
                 type="button"
                 onClick={() => {
-                  failedVisible.forEach((doc) => retry(doc.id));
-                  toast({ tone: "info", title: `Retrying ${failedVisible.length} sources` });
+                  failedVisible.forEach(handleRetry);
                 }}
                 className={buttonVariants({ size: "sm", variant: "secondary" })}
               >
@@ -240,17 +243,32 @@ export function KnowledgePage({ initialCollection }: { initialCollection?: strin
             </div>
           )}
 
-          {visible.length === 0 ? (
+          {loadStatus === "loading" ? (
+            <div aria-busy="true" aria-label="Loading sources" className="h-48 animate-pulse rounded-2xl bg-muted" />
+          ) : loadStatus === "error" ? (
+            <EmptyState
+              icon={RefreshCw}
+              title="Could not load your sources"
+              description={loadError ?? ""}
+              action={
+                <button type="button" onClick={() => void reloadKnowledge()} className={buttonVariants({ size: "sm" })}>
+                  Try again
+                </button>
+              }
+            />
+          ) : visible.length === 0 ? (
             inCollection.length === 0 ? (
               <EmptyState
                 icon={FileStack}
                 title="This collection is empty"
                 description="Upload documents, add a website or paste text to give your agents something to search."
                 action={
-                  <button type="button" onClick={() => setAddOpen(true)} className={buttonVariants({ size: "sm" })}>
-                    <Plus size={14} />
-                    Add source
-                  </button>
+                  canAdd && (
+                    <button type="button" onClick={() => setAddOpen(true)} className={buttonVariants({ size: "sm" })}>
+                      <Plus size={14} />
+                      Add source
+                    </button>
+                  )
                 }
               />
             ) : (
@@ -322,7 +340,7 @@ export function KnowledgePage({ initialCollection }: { initialCollection?: strin
                         <RelativeTime iso={doc.createdAt} />
                       </span>
                       <div className="relative z-10 col-start-2 row-span-2 row-start-1 flex items-center justify-end gap-1 md:col-start-auto md:row-span-1 md:row-start-auto">
-                        {doc.status === "failed" && (
+                        {doc.status === "failed" && canChange(doc) && (
                           <button
                             type="button"
                             onClick={() => handleRetry(doc)}
@@ -337,10 +355,11 @@ export function KnowledgePage({ initialCollection }: { initialCollection?: strin
                           label={`Actions for ${doc.name}`}
                           items={[
                             { label: "Preview", icon: Eye, onSelect: () => setPreviewId(doc.id) },
-                            ...(doc.status === "failed" ? [{ label: "Retry", icon: RotateCcw, onSelect: () => handleRetry(doc) }] : []),
-                            ...(doc.type === "url" && doc.status === "ready" ? [{ label: "Re-sync now", icon: RefreshCw, onSelect: () => handleResync(doc) }] : []),
-                            "separator" as const,
-                            { label: "Delete", icon: Trash2, danger: true, onSelect: () => requestDelete(doc) },
+                            ...(doc.status === "failed" && canChange(doc) ? [{ label: "Retry", icon: RotateCcw, onSelect: () => handleRetry(doc) }] : []),
+                            ...(doc.type === "url" && doc.status === "ready" && canChange(doc) ? [{ label: "Fetch again", icon: RefreshCw, onSelect: () => handleRetry(doc) }] : []),
+                            ...(canChange(doc)
+                              ? ["separator" as const, { label: "Delete", icon: Trash2, danger: true, onSelect: () => requestDelete(doc) }]
+                              : []),
                           ]}
                         />
                       </div>
@@ -364,10 +383,11 @@ export function KnowledgePage({ initialCollection }: { initialCollection?: strin
 
       <DocPreviewSheet
         doc={preview}
+        canChange={preview !== null && canChange(preview)}
         open={preview !== null}
         onOpenChange={(open) => !open && setPreviewId(null)}
         onRetry={handleRetry}
-        onResync={handleResync}
+        onResync={handleRetry}
         onDelete={(doc) => {
           setPreviewId(null);
           requestDelete(doc);
@@ -378,24 +398,14 @@ export function KnowledgePage({ initialCollection }: { initialCollection?: strin
         open={deleteOpen}
         onOpenChange={setDeleteOpen}
         title={`Delete “${pendingDelete?.name ?? "source"}”?`}
-        description="Its chunks will be removed from the index and agents will no longer cite it. You can undo right after."
+        description="The file and its chunks are permanently removed, and agents will no longer cite it."
         confirmLabel="Delete source"
         onConfirm={() => {
           if (!pendingDelete) return;
-          cancelIngest(pendingDelete.id);
-          const removed = knowledgeStore.remove(pendingDelete.id);
-          if (!removed) return;
-          toast({
-            title: "Source deleted",
-            description: `“${removed.item.name}” was removed.`,
-            action: {
-              label: "Undo",
-              onClick: () => {
-                knowledgeStore.restore(removed.item, removed.index);
-                if (inProgress(removed.item.status)) ingest(removed.item.id);
-              },
-            },
-          });
+          knowledgeStore.remove(pendingDelete.id).then(
+            () => toast({ title: "Source deleted", description: `“${pendingDelete.name}” was removed.` }),
+            failed(`Couldn't delete ${pendingDelete.name}`),
+          );
         }}
       />
     </div>

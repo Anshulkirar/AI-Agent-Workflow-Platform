@@ -5,8 +5,8 @@ import { useDeferredValue, useMemo, useState } from "react";
 import { LayoutGrid, List, Plus, Search, SearchX, X } from "lucide-react";
 import { buttonVariants } from "@/components/ui/button";
 import { Select } from "@/components/ui/Field";
-import { toolsById } from "@/lib/agents/catalog";
-import { useAgents } from "@/lib/agents/store";
+import { usePermissions } from "@/lib/organizations/permissions";
+import { reloadAgents, useAgentList, useConnectedTools } from "@/lib/agents/store";
 import type { Agent, AgentStatus } from "@/lib/agents/types";
 import { cn } from "@/lib/cn";
 import { AgentCard, AgentRow, NewAgentCard } from "./AgentCard";
@@ -29,12 +29,12 @@ const sorters: Record<Sort, (a: Agent, b: Agent) => number> = {
   runs: (a, b) => b.runs - a.runs,
 };
 
-function matches(agent: Agent, query: string) {
+function matches(agent: Agent, query: string, toolNames: Map<string, string>) {
   if (!query) return true;
   const haystack = [
     agent.name,
     agent.description,
-    ...agent.tools.map((id) => toolsById.get(id)?.name ?? ""),
+    ...agent.tools.map((id) => toolNames.get(id) ?? ""),
   ]
     .join(" ")
     .toLowerCase();
@@ -45,7 +45,11 @@ function matches(agent: Agent, query: string) {
 }
 
 export function AgentsList() {
-  const agents = useAgents();
+  const { items: agents, status, error } = useAgentList();
+  const tools = useConnectedTools().items;
+  const toolNames = useMemo(() => new Map(tools.map((tool) => [tool.id, tool.name])), [tools]);
+  const { can } = usePermissions();
+  const canCreate = can("agents:write");
   const { menuItems, toggleActive, dialog } = useAgentActions();
   const [filter, setFilter] = useState<Filter>("all");
   const [sort, setSort] = useState<Sort>("updated");
@@ -62,12 +66,12 @@ export function AgentsList() {
   const visible = useMemo(
     () =>
       agents
-        .filter((agent) => (filter === "all" || agent.status === filter) && matches(agent, deferredQuery))
+        .filter((agent) => (filter === "all" || agent.status === filter) && matches(agent, deferredQuery, toolNames))
         .sort(sorters[sort]),
-    [agents, filter, sort, deferredQuery],
+    [agents, filter, sort, deferredQuery, toolNames],
   );
 
-  const showCreateCard = filter === "all" && !deferredQuery;
+  const showCreateCard = canCreate && filter === "all" && !deferredQuery;
 
   return (
     <div className="space-y-6">
@@ -78,10 +82,12 @@ export function AgentsList() {
             {counts.all} agents · {counts.active} live. Build, manage and monitor your AI agents.
           </p>
         </div>
-        <Link href="/agents/new" className={buttonVariants({ className: "self-start sm:self-auto" })}>
-          <Plus size={16} />
-          Create Agent
-        </Link>
+        {canCreate && (
+          <Link href="/agents/new" className={buttonVariants({ className: "self-start sm:self-auto" })}>
+            <Plus size={16} />
+            Create Agent
+          </Link>
+        )}
       </header>
 
       <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
@@ -183,7 +189,34 @@ export function AgentsList() {
         </div>
       </div>
 
-      {visible.length === 0 && !showCreateCard ? (
+      {status === "loading" ? (
+        <div aria-busy="true" aria-label="Loading agents" className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+          {[0, 1, 2, 3].map((index) => (
+            <div key={index} className="h-48 animate-pulse rounded-2xl bg-muted" />
+          ))}
+        </div>
+      ) : status === "error" ? (
+        <div role="alert" className="flex flex-col items-center rounded-2xl border border-dashed border-border px-6 py-16 text-center">
+          <h2 className="font-semibold">Could not load agents</h2>
+          <p className="mt-1 max-w-sm text-sm text-muted-foreground">{error}</p>
+          <button type="button" onClick={() => void reloadAgents()} className={buttonVariants({ variant: "secondary", size: "sm", className: "mt-5" })}>
+            Try again
+          </button>
+        </div>
+      ) : agents.length === 0 ? (
+        <div className="flex flex-col items-center rounded-2xl border border-dashed border-border px-6 py-16 text-center">
+          <h2 className="font-semibold">No agents yet</h2>
+          <p className="mt-1 max-w-sm text-sm text-muted-foreground">
+            {canCreate ? "Create your first agent to get started." : "Nobody in this workspace has created an agent yet."}
+          </p>
+          {canCreate && (
+            <Link href="/agents/new" className={buttonVariants({ size: "sm", className: "mt-5" })}>
+              <Plus size={16} />
+              Create Agent
+            </Link>
+          )}
+        </div>
+      ) : visible.length === 0 && !showCreateCard ? (
         <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-border px-6 py-16 text-center animate-fade-in">
           <span className="flex size-12 items-center justify-center rounded-2xl bg-muted text-muted-foreground">
             <SearchX size={22} />

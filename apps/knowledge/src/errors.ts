@@ -1,4 +1,4 @@
-import type { ApiErrorBody, ErrorCode, FieldError } from "@agentflow/types";
+import type { ErrorCode, FieldError } from "@agentflow/types";
 import type { FastifyError, FastifyInstance } from "fastify";
 import { ZodError } from "zod";
 
@@ -8,9 +8,8 @@ export class AppError extends Error {
     this.name = "AppError";
   }
 }
-export const unauthenticated = () => new AppError(401, "UNAUTHENTICATED", "A valid authenticated user identity is required.");
+export const forbidden = (message: string) => new AppError(403, "FORBIDDEN", message);
 export const notFound = (resource = "Knowledge source") => new AppError(404, "NOT_FOUND", `${resource} not found.`);
-export const forbidden = () => new AppError(403, "FORBIDDEN", "You do not own this knowledge source.");
 
 export function registerErrorHandling(app: FastifyInstance) {
   app.setErrorHandler((error: FastifyError | AppError | ZodError, request, reply) => {
@@ -24,8 +23,11 @@ export function registerErrorHandling(app: FastifyInstance) {
           details: error.issues.map((issue) => ({ field: issue.path.join(".") || "body", message: issue.message })),
         },
       });
-    if ((error.statusCode ?? 500) === 413)
-      return reply.code(413).send({ error: { code: "PAYLOAD_TOO_LARGE", message: error.message } });
+    const status = error.statusCode ?? 500;
+    if (status === 413)
+      return reply.code(413).send({ error: { code: "PAYLOAD_TOO_LARGE", message: "The file is too large, or more than one was sent." } });
+    // Malformed requests the framework rejects itself, such as a broken multipart body.
+    if (status < 500) return reply.code(status).send({ error: { code: "BAD_REQUEST", message: error.message } });
     request.log.error(error);
     return reply.code(500).send({ error: { code: "INTERNAL_ERROR", message: "Something went wrong." } });
   });

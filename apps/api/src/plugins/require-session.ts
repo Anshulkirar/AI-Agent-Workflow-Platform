@@ -2,6 +2,7 @@ import {
   SESSION_COOKIE_NAME,
   type SessionVerification,
 } from "@agentflow/types";
+import { INTERNAL_TOKEN_HEADER, internalHeaders } from "@agentflow/tenancy";
 import type {
   FastifyInstance,
   FastifyRequest,
@@ -21,7 +22,7 @@ declare module "fastify" {
 }
 
 // Headers the gateway uses to tell downstream services who is calling. Only the gateway may set them.
-const IDENTITY_HEADERS = ["x-user-id", "x-session-id"] as const;
+const IDENTITY_HEADERS = ["x-user-id", "x-session-id", INTERNAL_TOKEN_HEADER] as const;
 
 const unauthenticated = () =>
   new AppError(401, "UNAUTHENTICATED", "You need to sign in to continue.");
@@ -29,6 +30,7 @@ const unauthenticated = () =>
 export function registerRequireSession(
   app: FastifyInstance,
   authServiceUrl: string,
+  internalToken: string,
 ) {
   // A client could send `x-user-id: <someone else>`; drop such headers before anything else runs.
   app.addHook("onRequest", async (request) => {
@@ -50,6 +52,7 @@ export function registerRequireSession(
           headers: {
             "content-type": "application/json",
             "x-request-id": request.id,
+            ...internalHeaders(internalToken),
           },
           body: JSON.stringify({ token }),
           signal: AbortSignal.timeout(3_000),
@@ -59,6 +62,14 @@ export function registerRequireSession(
         throw serviceUnavailable();
       }
 
+      // A rejected internal token is our misconfiguration, not the user's session: don't sign them out.
+      if (response.status === 401) {
+        const body = (await response.json().catch(() => null)) as { error?: { code?: string } } | null;
+        if (body?.error?.code === "INTERNAL_AUTH_FAILED") {
+          request.log.error("auth service rejected INTERNAL_API_TOKEN");
+          throw serviceUnavailable();
+        }
+      }
       if (response.status === 401 || response.status === 400)
         throw unauthenticated();
       if (!response.ok) throw serviceUnavailable();

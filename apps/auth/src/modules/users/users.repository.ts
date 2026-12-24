@@ -1,7 +1,7 @@
 import type { Queryable } from "@agentflow/db";
 import type { PublicUser } from "@agentflow/types";
 
-export type UserRow = { id: string; email: string; name: string; role: "member" | "admin"; created_at: Date };
+export type UserRow = { id: string; email: string; name: string; role: "member" | "admin"; created_at: Date; suspended_at?: Date | null };
 
 // Explicit column list: `SELECT *` would eventually leak password_hash somewhere.
 const PUBLIC_COLUMNS = "id, email, name, role, created_at";
@@ -31,7 +31,7 @@ export async function findUserCredentials(
   email: string,
 ): Promise<(UserRow & { password_hash: string }) | null> {
   const { rows } = await db.query<UserRow & { password_hash: string }>(
-    `SELECT ${PUBLIC_COLUMNS}, password_hash FROM users WHERE email = $1`,
+    `SELECT ${PUBLIC_COLUMNS}, suspended_at, password_hash FROM users WHERE email = $1`,
     [email],
   );
   return rows[0] ?? null;

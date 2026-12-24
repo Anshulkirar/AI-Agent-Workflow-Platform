@@ -37,7 +37,7 @@ async function forward(request: NextRequest): Promise<Response> {
     } as RequestInit);
   } catch {
     const body: ApiErrorBody = { error: { code: "SERVICE_UNAVAILABLE", message: "Service temporarily unavailable." } };
-    return Response.json(body, { status: 503 });
+    return Response.json(body, { status: 503, headers: { "x-content-type-options": "nosniff" } });
   }
 
   const responseHeaders = new Headers(upstream.headers);

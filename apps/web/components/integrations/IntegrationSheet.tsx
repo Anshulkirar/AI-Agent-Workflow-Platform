@@ -56,7 +56,7 @@ export function IntegrationSheet({
   const [submitted, setSubmitted] = useState(false);
   const [tab, setTab] = useState<Tab>("setup");
   // Results are recorded below (after the test) instead of on a tool install.
-  const test = useConnectionTest(definition.id, definition.name, noop);
+  const test = useConnectionTest(definition.name, noop);
   const errors = validateConnection(definition.fields, values);
   const shown = submitted ? errors : {};
   const dirty = JSON.stringify(values) !== JSON.stringify(initialConfig);

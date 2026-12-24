@@ -1,4 +1,8 @@
 import type { Pool } from "@agentflow/db";
+import { lockStorageUsage, storageLimitBytes, storageLimitMessage, type PlanEntitlements } from "@agentflow/tenancy";
+import { AppError } from "../../errors.js";
+import { toVector } from "@agentflow/embeddings";
+import type { TenantContext, TenantScope } from "@agentflow/types";
 
 export type KnowledgeSourceRow = {
   id: string;
@@ -30,6 +34,7 @@ export type KnowledgeSourceRow = {
 export function toSource(row: KnowledgeSourceRow) {
   return {
     id: row.id,
+    ownerId: row.user_id,
     name: row.name,
     type: row.type,
     fileKind: row.file_kind ?? undefined,
@@ -56,28 +61,23 @@ export function toSource(row: KnowledgeSourceRow) {
 export class SourcesRepository {
   constructor(private db: Pool) {}
 
-  async list(userId: string) {
+  async list(scope: TenantScope) {
     const result = await this.db.query<KnowledgeSourceRow>(
-      "SELECT * FROM knowledge_sources WHERE user_id = $1 ORDER BY created_at DESC",
-      [userId],
+      "SELECT * FROM knowledge_sources WHERE organization_id = $1 AND workspace_id = $2 ORDER BY created_at DESC",
+      [scope.organizationId, scope.workspaceId],
     );
     return result.rows.map(toSource);
   }
 
-  async find(userId: string, id: string) {
+  async find(scope: TenantScope, id: string) {
     const result = await this.db.query<KnowledgeSourceRow>(
-      "SELECT * FROM knowledge_sources WHERE id = $1 AND user_id = $2",
-      [id, userId],
+      "SELECT * FROM knowledge_sources WHERE id = $1 AND organization_id = $2 AND workspace_id = $3",
+      [id, scope.organizationId, scope.workspaceId],
     );
     return result.rows[0] ? toSource(result.rows[0]) : null;
   }
 
-  async findRow(id: string) {
-    const result = await this.db.query<KnowledgeSourceRow>("SELECT * FROM knowledge_sources WHERE id = $1", [id]);
-    return result.rows[0] ?? null;
-  }
-
-  async create(userId: string, input: {
+  async create(tenant: TenantContext, input: {
     name: string;
     type: "file" | "url" | "text";
     collectionId: string;
@@ -87,23 +87,43 @@ export class SourcesRepository {
     storagePath?: string;
     textContent?: string;
     sizeBytes?: number;
-  }) {
-    const result = await this.db.query<KnowledgeSourceRow>(
+  }, plan: PlanEntitlements) {
+    const size = input.sizeBytes ?? Buffer.byteLength(input.textContent ?? "");
+    const max = storageLimitBytes(plan);
+    const client = await this.db.connect();
+    try {
+      await client.query("BEGIN");
+      if (max !== Infinity) {
+        const used = await lockStorageUsage(client, tenant.workspaceId);
+        // A URL counts 0 until the worker has fetched it, so it needs some room left to start.
+        if (used + size > max || (input.type === "url" && used >= max)) {
+          throw new AppError(402, "PLAN_LIMIT_REACHED", storageLimitMessage(plan));
+        }
+      }
+      const result = await client.query<KnowledgeSourceRow>(
       `INSERT INTO knowledge_sources
-       (user_id, name, type, file_kind, source_url, storage_path, text_content, collection_id, tags, size_bytes, stage, status, progress)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'queued',0)
+       (user_id, name, type, file_kind, source_url, storage_path, text_content, collection_id, tags, size_bytes, stage, organization_id, workspace_id, status, progress)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'queued',0)
        RETURNING *`,
       [
-        userId, input.name, input.type, input.fileKind ?? null, input.url ?? null,
+        tenant.userId, input.name, input.type, input.fileKind ?? null, input.url ?? null,
         input.storagePath ?? null, input.textContent ?? null, input.collectionId,
-        JSON.stringify(input.tags), input.sizeBytes ?? Buffer.byteLength(input.textContent ?? ""),
+        JSON.stringify(input.tags), size,
         input.type === "file" ? "uploading" : input.type === "url" ? "crawling" : "chunking",
+        tenant.organizationId, tenant.workspaceId,
       ],
-    );
-    return toSource(result.rows[0]!);
+      );
+      await client.query("COMMIT");
+      return toSource(result.rows[0]!);
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
-  async update(userId: string, id: string, input: Record<string, unknown>) {
+  async update(scope: TenantScope, id: string, input: Record<string, unknown>) {
     const fields: string[] = [];
     const values: unknown[] = [];
     const columns: Record<string, string> = { name: "name", collectionId: "collection_id", tags: "tags", syncSchedule: "sync_schedule" };
@@ -113,68 +133,92 @@ export class SourcesRepository {
         fields.push(`${column} = $${values.length}`);
       }
     }
-    if (!fields.length) return this.find(userId, id);
-    values.push(id, userId);
+    if (!fields.length) return this.find(scope, id);
+    values.push(id, scope.organizationId, scope.workspaceId);
     const result = await this.db.query<KnowledgeSourceRow>(
-      `UPDATE knowledge_sources SET ${fields.join(", ")}, updated_at = now() WHERE id = $${values.length - 1} AND user_id = $${values.length} RETURNING *`,
+      `UPDATE knowledge_sources SET ${fields.join(", ")}, updated_at = now() WHERE id = $${values.length - 2} AND organization_id = $${values.length - 1} AND workspace_id = $${values.length} RETURNING *`,
       values,
     );
     return result.rows[0] ? toSource(result.rows[0]) : null;
   }
 
-  async remove(userId: string, id: string) {
+  async remove(scope: TenantScope, id: string) {
     const result = await this.db.query<{ storage_path: string | null }>(
-      "DELETE FROM knowledge_sources WHERE id = $1 AND user_id = $2 RETURNING storage_path",
-      [id, userId],
+      "DELETE FROM knowledge_sources WHERE id = $1 AND organization_id = $2 AND workspace_id = $3 RETURNING storage_path",
+      [id, scope.organizationId, scope.workspaceId],
     );
     return result.rows[0]?.storage_path ?? null;
   }
 
-  async retry(id: string) {
+  async retry(scope: TenantScope, id: string) {
     await this.db.query(
-      "UPDATE knowledge_sources SET status = 'queued', stage = CASE WHEN type = 'file' THEN 'uploading' WHEN type = 'url' THEN 'crawling' ELSE 'chunking' END, progress = 0, error_message = NULL, updated_at = now() WHERE id = $1",
-      [id],
+      "UPDATE knowledge_sources SET status = 'queued', stage = CASE WHEN type = 'file' THEN 'uploading' WHEN type = 'url' THEN 'crawling' ELSE 'chunking' END, progress = 0, error_message = NULL, updated_at = now() WHERE id = $1 AND organization_id = $2 AND workspace_id = $3",
+      [id, scope.organizationId, scope.workspaceId],
     );
   }
 
-  async owner(id: string) {
-    const result = await this.db.query<{ user_id: string }>("SELECT user_id FROM knowledge_sources WHERE id = $1", [id]);
-    return result.rows[0]?.user_id ?? null;
-  }
-
-  async associate(userId: string, id: string, agentId: string) {
+  async associate(scope: TenantScope, id: string, agentId: string) {
     await this.db.query(
-      "INSERT INTO knowledge_agent_associations (agent_id, source_id) SELECT $1, id FROM knowledge_sources WHERE id = $2 AND user_id = $3 ON CONFLICT DO NOTHING",
-      [agentId, id, userId],
+      "INSERT INTO knowledge_agent_associations (agent_id, source_id) SELECT $1, id FROM knowledge_sources WHERE id = $2 AND organization_id = $3 AND workspace_id = $4 ON CONFLICT DO NOTHING",
+      [agentId, id, scope.organizationId, scope.workspaceId],
     );
   }
 
-  async unassociate(userId: string, id: string, agentId: string) {
+  async unassociate(scope: TenantScope, id: string, agentId: string) {
     const result = await this.db.query(
-      "DELETE FROM knowledge_agent_associations WHERE agent_id = $1 AND source_id = $2 AND EXISTS (SELECT 1 FROM knowledge_sources WHERE id = $2 AND user_id = $3)",
-      [agentId, id, userId],
+      "DELETE FROM knowledge_agent_associations WHERE agent_id = $1 AND source_id = $2 AND EXISTS (SELECT 1 FROM knowledge_sources WHERE id = $2 AND organization_id = $3 AND workspace_id = $4)",
+      [agentId, id, scope.organizationId, scope.workspaceId],
     );
     return result.rowCount === 1;
   }
 
-  async search(userId: string, query: number[], limit: number) {
-    const result = await this.db.query<{ id: string; source_id: string; chunk_index: number; content: string; embedding: unknown }>(
-      `SELECT c.id, c.source_id, c.chunk_index, c.content, c.embedding
-       FROM knowledge_chunks c
-       JOIN knowledge_sources s ON s.id = c.source_id
-       WHERE s.user_id = $1`,
-      [userId],
+  /** The sources an agent has in this workspace: those its version lists, plus those attached to it here. */
+  async linkedSources(scope: TenantScope, agentId: string, listed: string[]) {
+    const result = await this.db.query<{ id: string; status: string }>(
+      `SELECT id, status FROM knowledge_sources
+       WHERE organization_id = $1 AND workspace_id = $2
+         AND (id = ANY($3::uuid[]) OR id IN (SELECT source_id FROM knowledge_agent_associations WHERE agent_id = $4))`,
+      [scope.organizationId, scope.workspaceId, listed, agentId],
     );
-    const cosine = (a: number[], b: number[]) => {
-      const dot = a.reduce((sum, value, index) => sum + value * (b[index] ?? 0), 0);
-      const length = Math.sqrt(a.reduce((sum, value) => sum + value * value, 0)) *
-        Math.sqrt(b.reduce((sum, value) => sum + value * value, 0));
-      return length ? dot / length : 0;
-    };
-    const embedding = (value: unknown) => Array.isArray(value) ? value.map(Number).filter(Number.isFinite) : [];
-    return result.rows
-      .map((row) => ({ ...row, embedding: undefined, score: cosine(query, embedding(row.embedding)) }))
-      .sort((a, b) => b.score - a.score)
-      .slice(0, limit);
+    return result.rows;
+  }
+
+  /** Nearest chunks by cosine distance, within the caller's workspace only, optionally in some sources. */
+  async search(scope: TenantScope, query: number[], model: string, limit: number, sourceIds?: string[]) {
+    const client = await this.db.connect();
+    try {
+      await client.query("BEGIN");
+      // The workspace filter applies after the index is read: without this, a workspace holding a
+      // small share of all chunks could get too few results, or none.
+      await client.query("SET LOCAL hnsw.iterative_scan = strict_order");
+      const result = await client.query<{
+        id: string;
+        source_id: string;
+        source_name: string;
+        source_type: string;
+        file_kind: string | null;
+        source_url: string | null;
+        chunk_index: number;
+        content: string;
+        score: number;
+      }>(
+        `SELECT c.id, c.source_id, s.name AS source_name, s.type AS source_type, s.file_kind, s.source_url, c.chunk_index, c.content,
+                1 - (c.embedding <=> $1::vector) AS score
+         FROM knowledge_chunks c
+         JOIN knowledge_sources s ON s.id = c.source_id
+         WHERE s.organization_id = $2 AND s.workspace_id = $3 AND c.embedding_model = $4
+           AND ($6::uuid[] IS NULL OR c.source_id = ANY($6::uuid[]))
+         ORDER BY c.embedding <=> $1::vector
+         LIMIT $5`,
+        [toVector(query), scope.organizationId, scope.workspaceId, model, limit, sourceIds ?? null],
+      );
+      await client.query("COMMIT");
+      return result.rows;
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 }

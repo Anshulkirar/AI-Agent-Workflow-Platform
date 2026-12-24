@@ -2,6 +2,7 @@
 
 import { useCallback, useState, type ReactNode } from "react";
 import { Toaster } from "@/components/ui/Toaster";
+import { PageGuard } from "@/components/organizations/PageGuard";
 import Sidebar from "./Sidebar";
 import Topbar from "./Topbar";
 import { toggleSidebarCollapsed, useIsDesktop, useSidebarCollapsed } from "./use-sidebar";
@@ -30,7 +31,7 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
 
         <main className="w-full min-w-0 flex-1">
           <div className="mx-auto max-w-[1600px] p-4 sm:p-6 lg:p-8">
-            {children}
+            <PageGuard>{children}</PageGuard>
           </div>
         </main>
       </div>

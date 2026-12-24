@@ -1,4 +1,5 @@
 import type { Pool } from "@agentflow/db";
+import type { TenantContext, TenantScope } from "@agentflow/types";
 
 type RunRow = {
   id: string;
@@ -22,6 +23,8 @@ type RunRow = {
   prompt_tokens: number;
   completion_tokens: number;
   rerun_of: string | null;
+  usage: unknown | null;
+  citations: unknown[] | null;
   created_at: Date;
   updated_at: Date;
 };
@@ -49,6 +52,8 @@ export function toRun(row: RunRow) {
     promptTokens: row.prompt_tokens,
     completionTokens: row.completion_tokens,
     rerunOf: row.rerun_of ?? undefined,
+    usage: row.usage ?? undefined,
+    citations: row.citations ?? undefined,
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
   };
@@ -76,7 +81,7 @@ export class RunsRepository {
   }
 
   async create(
-    userId: string,
+    tenant: TenantContext,
     input: {
       sourceType: "agent" | "workflow";
       sourceId: string;
@@ -86,13 +91,15 @@ export class RunsRepository {
       timeoutMs: number;
       maxAttempts: number;
       rerunOf?: string;
+      idempotencyKey?: string;
     },
   ) {
     const result = await this.db.query<RunRow>(
-      `INSERT INTO execution_runs (user_id, source_type, source_id, source_name, trigger, input, timeout_ms, max_attempts, rerun_of)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+      `INSERT INTO execution_runs (user_id, source_type, source_id, source_name, trigger, input, timeout_ms, max_attempts, rerun_of, organization_id, workspace_id, idempotency_key)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+       ON CONFLICT (organization_id, workspace_id, user_id, idempotency_key) DO NOTHING RETURNING *`,
       [
-        userId,
+        tenant.userId,
         input.sourceType,
         input.sourceId,
         input.sourceName,
@@ -101,28 +108,38 @@ export class RunsRepository {
         input.timeoutMs,
         input.maxAttempts,
         input.rerunOf ?? null,
+        tenant.organizationId,
+        tenant.workspaceId,
+        input.idempotencyKey ?? null,
       ],
     );
-    return toRun(result.rows[0]!);
+    // No row: a concurrent request with the same key inserted first.
+    return result.rows[0] ? toRun(result.rows[0]) : null;
   }
 
-  async list(userId: string, limit = 200, before?: string) {
-    const result = before
-      ? await this.db.query<RunRow>(
-          "SELECT * FROM execution_runs WHERE user_id = $1 AND created_at < $2 ORDER BY created_at DESC LIMIT $3",
-          [userId, before, limit],
-        )
-      : await this.db.query<RunRow>(
-          "SELECT * FROM execution_runs WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2",
-          [userId, limit],
-        );
+  async findByIdempotencyKey(tenant: TenantContext, key: string) {
+    const result = await this.db.query<RunRow>(
+      `SELECT * FROM execution_runs
+       WHERE organization_id = $1 AND workspace_id = $2 AND user_id = $3 AND idempotency_key = $4`,
+      [tenant.organizationId, tenant.workspaceId, tenant.userId, key],
+    );
+    return result.rows[0] ? this.withLogs(result.rows[0]) : null;
+  }
+
+  async list(scope: TenantScope, limit = 200, before?: string) {
+    const result = await this.db.query<RunRow>(
+      `SELECT * FROM execution_runs
+       WHERE organization_id = $1 AND workspace_id = $2 AND ($3::timestamptz IS NULL OR created_at < $3)
+       ORDER BY created_at DESC LIMIT $4`,
+      [scope.organizationId, scope.workspaceId, before ?? null, limit],
+    );
     return Promise.all(result.rows.map((row) => this.withLogs(row)));
   }
 
-  async find(userId: string, id: string) {
+  async find(scope: TenantScope, id: string) {
     const result = await this.db.query<RunRow>(
-      "SELECT * FROM execution_runs WHERE id = $1 AND user_id = $2",
-      [id, userId],
+      "SELECT * FROM execution_runs WHERE id = $1 AND organization_id = $2 AND workspace_id = $3",
+      [id, scope.organizationId, scope.workspaceId],
     );
     return result.rows[0] ? this.withLogs(result.rows[0]) : null;
   }
@@ -135,26 +152,19 @@ export class RunsRepository {
     return result.rows[0] ? toRun(result.rows[0]) : null;
   }
 
-  async findOwner(id: string) {
-    const result = await this.db.query<{ user_id: string }>(
-      "SELECT user_id FROM execution_runs WHERE id = $1",
-      [id],
+  async cancel(scope: TenantScope, id: string) {
+    const result = await this.db.query<RunRow>(
+      `UPDATE execution_runs SET status = 'cancelled', completed_at = COALESCE(completed_at, now()),
+       duration_ms = CASE WHEN started_at IS NULL THEN 0 ELSE GREATEST(0, EXTRACT(EPOCH FROM (now() - started_at)) * 1000)::integer END, updated_at = now()
+       WHERE id = $1 AND organization_id = $2 AND workspace_id = $3 AND status IN ('queued', 'running') RETURNING *`,
+      [id, scope.organizationId, scope.workspaceId],
     );
-    return result.rows[0]?.user_id ?? null;
-  }
-
-  async cancel(userId: string, id: string) {
+    if (!result.rows[0]) return null;
     await this.db.query(
       "UPDATE workflow_node_runs SET status='cancelled', completed_at=COALESCE(completed_at,now()),updated_at=now() WHERE run_id=$1 AND status IN ('pending','queued','running')",
       [id],
     );
-    const result = await this.db.query<RunRow>(
-      `UPDATE execution_runs SET status = 'cancelled', completed_at = COALESCE(completed_at, now()),
-       duration_ms = CASE WHEN started_at IS NULL THEN 0 ELSE GREATEST(0, EXTRACT(EPOCH FROM (now() - started_at)) * 1000)::integer END, updated_at = now()
-       WHERE id = $1 AND user_id = $2 AND status IN ('queued', 'running') RETURNING *`,
-      [id, userId],
-    );
-    return result.rows[0] ? this.withLogs(result.rows[0]) : null;
+    return this.withLogs(result.rows[0]);
   }
 
   async start(id: string) {
@@ -205,8 +215,9 @@ export class RunsRepository {
       message: string;
       step_id: string | null;
       created_at: Date;
+      usage: unknown | null;
     }>(
-      "SELECT id, at_ms, level, message, step_id, created_at FROM execution_logs WHERE run_id = $1 ORDER BY id",
+      "SELECT id, at_ms, level, message, step_id, created_at, usage FROM execution_logs WHERE run_id = $1 ORDER BY id",
       [id],
     );
     return result.rows.map((log) => ({
@@ -216,6 +227,7 @@ export class RunsRepository {
       message: log.message,
       stepId: log.step_id ?? undefined,
       createdAt: log.created_at.toISOString(),
+      usage: log.usage ?? undefined,
     }));
   }
 

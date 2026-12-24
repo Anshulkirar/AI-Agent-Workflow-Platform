@@ -4,7 +4,10 @@ import type {
   ErrorCode,
   FieldError,
   LoginRequest,
+  LoginResponse,
   RegisterRequest,
+  TwoFactorSetupResponse,
+  TwoFactorStatus,
 } from "@agentflow/types";
 
 /**
@@ -26,11 +29,11 @@ export class AuthRequestError extends Error {
   }
 }
 
-async function request<T>(path: string, body?: unknown): Promise<T> {
+async function request<T>(path: string, body?: unknown, method: "GET" | "POST" = "POST"): Promise<T> {
   let response: Response;
   try {
     response = await fetch(`/api/v1/auth${path}`, {
-      method: "POST",
+      method,
       // Logout has no body; sending a JSON content type with an empty body is a 400.
       ...(body !== undefined && {
         headers: { "content-type": "application/json" },
@@ -56,8 +59,24 @@ async function request<T>(path: string, body?: unknown): Promise<T> {
 
 export const authClient = {
   register: (input: RegisterRequest) => request<AuthResponse>("/register", input),
-  login: (input: LoginRequest) => request<AuthResponse>("/login", input),
+  login: (input: LoginRequest) => request<LoginResponse>("/login", input),
+  completeLogin: (challengeToken: string, proof: TwoFactorProof) =>
+    request<AuthResponse>("/login/2fa", { challengeToken, ...proof }),
   logout: () => request<void>("/logout"),
+  requestPasswordReset: (email: string) => request<void>("/password-reset/request", { email }),
+  confirmPasswordReset: (token: string, password: string) => request<void>("/password-reset/confirm", { token, password }),
+};
+
+export type TwoFactorProof = { code: string } | { recoveryCode: string };
+
+/** Managing 2FA. Every check happens in the auth service; nothing secret is kept in the browser. */
+export const twoFactorClient = {
+  status: () => request<TwoFactorStatus>("/2fa", undefined, "GET"),
+  setup: (password: string) => request<TwoFactorSetupResponse>("/2fa/setup", { password }),
+  enable: (code: string) => request<{ recoveryCodes: string[] }>("/2fa/enable", { code }),
+  disable: (password: string, proof: TwoFactorProof) => request<void>("/2fa/disable", { password, ...proof }),
+  regenerate: (password: string, proof: TwoFactorProof) =>
+    request<{ recoveryCodes: string[] }>("/2fa/recovery-codes", { password, ...proof }),
 };
 
 /** Only same-site paths, so `?next=https://evil.example` can't turn login into an open redirect. */

@@ -12,28 +12,13 @@ import { knowledgeSources } from "@/lib/agents/catalog";
 import { useAgents } from "@/lib/agents/store";
 import { cn } from "@/lib/cn";
 import { formatCompact } from "@/lib/format";
-import { estimateTokens, formatBytes, stageLabels, stagesFor } from "@/lib/knowledge/files";
+import { formatBytes, stageLabels, stagesFor } from "@/lib/knowledge/files";
 import type { KnowledgeDoc } from "@/lib/knowledge/types";
 import { DocStatus, SourceIcon, sourceLabel } from "./KnowledgeVisuals";
 
-/** Splits extracted text into display chunks (roughly how the indexer sees it). */
-function sampleChunks(text: string) {
-  const paragraphs = text.split(/\n{2,}/).filter((part) => part.trim());
-  const chunks: string[] = [];
-  let current = "";
-  for (const paragraph of paragraphs) {
-    if ((current + paragraph).length > 420 && current) {
-      chunks.push(current.trim());
-      current = "";
-    }
-    current += `${paragraph}\n\n`;
-  }
-  if (current.trim()) chunks.push(current.trim());
-  return chunks.slice(0, 3);
-}
-
 export function DocPreviewSheet({
   doc,
+  canChange,
   open,
   onOpenChange,
   onRetry,
@@ -41,6 +26,7 @@ export function DocPreviewSheet({
   onDelete,
 }: {
   doc: KnowledgeDoc | null;
+  canChange: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onRetry: (doc: KnowledgeDoc) => void;
@@ -51,11 +37,10 @@ export function DocPreviewSheet({
   if (!doc) return null;
 
   const collection = knowledgeSources.find((item) => item.id === doc.collectionId);
-  const usedBy = agents.filter((agent) => agent.knowledge.includes(doc.collectionId));
+  const usedBy = agents.filter((agent) => agent.knowledge.includes(doc.id));
   const stages = stagesFor(doc.type);
   const currentStage = doc.stage ? stages.indexOf(doc.stage) : -1;
   const processing = doc.status === "processing" || doc.status === "queued";
-  const chunks = doc.status === "ready" ? sampleChunks(doc.preview) : [];
 
   const rows: [string, ReactNode][] = [
     ["Type", sourceLabel(doc)],
@@ -71,10 +56,8 @@ export function DocPreviewSheet({
           ],
         ] as [string, ReactNode][])
       : []),
-    ...(doc.crawl ? ([["Crawl", `Depth ${doc.crawl.depth} · up to ${doc.crawl.maxPages} pages${doc.crawl.includeSubpaths ? " · sub-pages" : ""}`]] as [string, ReactNode][]) : []),
-    ...(doc.syncSchedule ? ([["Re-sync", doc.syncSchedule === "manual" ? "Manually" : doc.syncSchedule === "daily" ? "Daily" : "Weekly"]] as [string, ReactNode][]) : []),
     ["Size", doc.sizeBytes ? formatBytes(doc.sizeBytes) : "—"],
-    ...(doc.pages ? ([[doc.type === "url" ? "Pages crawled" : "Pages", doc.pages.toLocaleString("en-US")]] as [string, ReactNode][]) : []),
+    ...(doc.pages ? ([["Pages", doc.pages.toLocaleString("en-US")]] as [string, ReactNode][]) : []),
     ["Chunks", doc.chunks ? doc.chunks.toLocaleString("en-US") : "—"],
     ["Tokens", doc.tokens ? formatCompact(doc.tokens) : "—"],
     ["Added", <RelativeTime key="added" iso={doc.createdAt} />],
@@ -93,7 +76,7 @@ export function DocPreviewSheet({
         </span>
       }
       footer={
-        <>
+        canChange && <>
           <button type="button" onClick={() => onDelete(doc)} className={buttonVariants({ variant: "ghost", className: "mr-auto text-danger hover:bg-danger-soft hover:text-danger" })}>
             <Trash2 size={15} />
             Delete
@@ -107,7 +90,7 @@ export function DocPreviewSheet({
           {doc.status === "ready" && doc.type === "url" && (
             <button type="button" onClick={() => onResync(doc)} className={buttonVariants({ variant: "secondary" })}>
               <RefreshCw size={15} />
-              Re-sync now
+              Fetch again
             </button>
           )}
         </>
@@ -122,10 +105,7 @@ export function DocPreviewSheet({
           {doc.status === "failed" && (
             <p role="alert" className="mb-3 flex items-start gap-2 rounded-xl border border-danger/30 bg-danger-soft px-3 py-2.5 text-sm text-danger">
               <CircleX size={16} className="mt-0.5 shrink-0" />
-              <span>
-                {doc.error}
-                {doc.failMode === "permanent" && <span className="mt-1 block text-xs text-foreground/70">Retrying will likely fail until the source is fixed.</span>}
-              </span>
+              <span className="min-w-0 break-words">{doc.error}</span>
             </p>
           )}
           <ol className="flex flex-wrap gap-2">
@@ -173,29 +153,10 @@ export function DocPreviewSheet({
           </section>
         )}
 
-        {chunks.length > 0 && (
-          <section aria-label="Sample chunks">
-            <h3 className="mb-3 text-xs font-semibold uppercase tracking-wider text-subtle-foreground">
-              Sample chunks <span className="normal-case tracking-normal">· {doc.chunks.toLocaleString("en-US")} total</span>
-            </h3>
-            <ol className="space-y-2">
-              {chunks.map((chunk, index) => (
-                <li key={index} className="rounded-xl border border-border p-3">
-                  <p className="mb-1.5 flex justify-between text-[11px] font-semibold text-muted-foreground">
-                    <span>Chunk {index + 1}</span>
-                    <span className="tabular-nums">{estimateTokens(chunk)} tokens</span>
-                  </p>
-                  <p className="line-clamp-3 text-xs leading-5">{chunk}</p>
-                </li>
-              ))}
-            </ol>
-          </section>
-        )}
-
         <section aria-label="Used by">
           <h3 className="mb-3 text-xs font-semibold uppercase tracking-wider text-subtle-foreground">Available to agents</h3>
           {usedBy.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No agents use the “{collection?.name}” collection yet.</p>
+            <p className="text-sm text-muted-foreground">No agents use this source yet.</p>
           ) : (
             <ul className="flex flex-wrap gap-2">
               {usedBy.map((agent) => (

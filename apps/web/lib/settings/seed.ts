@@ -2,8 +2,6 @@ import { defaultSettings } from "@/lib/agents/catalog";
 import type {
   ApiKey,
   AuditEvent,
-  Billing,
-  Member,
   NotificationEvent,
   NotificationPrefs,
   Profile,
@@ -30,26 +28,6 @@ export const seedWorkspace: WorkspaceSettings = {
   modelDefaults: defaultSettings,
   retentionDays: 90,
 };
-
-export const seedBilling: Billing = {
-  planId: "pro",
-  status: "trialing",
-  interval: "monthly",
-  trialEndsAt: at(10, 23, 23, 59),
-  billingEmail: "billing@acme.com",
-  company: "Acme Inc.",
-  address: "",
-  taxId: "",
-};
-
-export const seedMembers: Member[] = [
-  { id: "m-anshul", name: "Anshul", email: "anshul@acme.com", role: "owner", status: "active", avatarColor: "indigo", invitedAt: at(8, 14), joinedAt: at(8, 14), lastActiveAt: at(10, 18, 10) },
-  { id: "m-maya", name: "Maya Chen", email: "maya@acme.com", role: "admin", status: "active", avatarColor: "violet", invitedAt: at(8, 20), joinedAt: at(8, 20, 11), lastActiveAt: at(10, 18, 8, 30) },
-  { id: "m-leo", name: "Leo Park", email: "leo@acme.com", role: "member", status: "active", avatarColor: "sky", invitedAt: at(9, 2), joinedAt: at(9, 2, 15), lastActiveAt: at(10, 17, 16, 45) },
-  { id: "m-sam", name: "Sam Rivera", email: "sam@acme.com", role: "member", status: "active", avatarColor: "emerald", invitedAt: at(9, 10), joinedAt: at(9, 11, 9), lastActiveAt: at(10, 16, 12) },
-  { id: "m-priya", name: "Priya Nair", email: "priya@acme.com", role: "viewer", status: "active", avatarColor: "amber", invitedAt: at(9, 28), joinedAt: at(9, 29, 10), lastActiveAt: at(10, 11, 14) },
-  { id: "m-jordan", name: "", email: "jordan@acme.com", role: "member", status: "invited", avatarColor: "rose", invitedAt: at(10, 16, 13), joinedAt: null, lastActiveAt: null },
-];
 
 export const seedApiKeys: ApiKey[] = [
   {
@@ -132,10 +110,6 @@ export const seedNotifications: NotificationPrefs = {
 };
 
 export const seedSecurity: SecuritySettings = {
-  twoFactorEnabled: false,
-  twoFactorEnabledAt: null,
-  twoFactorSecret: null,
-  recoveryCodesRemaining: 0,
   passwordChangedAt: at(8, 14),
   requireTwoFactor: false,
   sessionTimeoutHours: 72,

@@ -16,6 +16,19 @@ export const urlSourceSchema = z.object({
   collectionId: z.string().trim().min(1).max(200),
   tags: z.array(z.string().trim().min(1).max(50)).max(20).default([]),
 });
+export const uploadSchema = z.object({
+  name: z.string().trim().min(1).max(200),
+  collectionId: z.string().trim().min(1).max(200),
+  tags: z.array(z.string().trim().min(1).max(50)).max(20),
+});
+export const retrieveSchema = z.object({
+  userId: z.uuid(),
+  organizationId: z.uuid(),
+  workspaceId: z.uuid(),
+  sourceIds: z.array(z.uuid()).max(1000),
+  query: z.string().trim().min(1).max(10_000),
+  topK: z.number().int().min(1).max(20),
+});
 export const sourcePatchSchema = z.object({
   name: z.string().trim().min(1).max(200).optional(),
   collectionId: z.string().trim().min(1).max(200).optional(),

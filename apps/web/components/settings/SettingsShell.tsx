@@ -11,12 +11,14 @@ import {
   Command,
   CreditCard,
   KeyRound,
+  Network,
   ShieldCheck,
   UserRound,
   Users,
 } from "lucide-react";
 import { cn } from "@/lib/cn";
-import { useWorkspaceSettings } from "@/lib/settings/store";
+import { useOrganization } from "@/lib/organizations/context";
+import { permissionForPath, usePermissions } from "@/lib/organizations/permissions";
 
 const groups = [
   {
@@ -30,7 +32,8 @@ const groups = [
   {
     label: "Workspace",
     items: [
-      { label: "General", href: "/settings/workspace", icon: Building2 },
+      { label: "Organization", href: "/settings/organization", icon: Network },
+      { label: "Workspace", href: "/settings/workspace", icon: Building2 },
       { label: "Team", href: "/settings/team", icon: Users },
       { label: "API keys", href: "/settings/api-keys", icon: KeyRound },
       { label: "Billing & usage", href: "/settings/billing", icon: CreditCard },
@@ -47,7 +50,15 @@ const groups = [
 
 export function SettingsShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
-  const workspace = useWorkspaceSettings();
+  const { workspace } = useOrganization();
+  const { can } = usePermissions();
+  const visibleGroups = groups.map((group) => ({
+    ...group,
+    items: group.items.filter((item) => {
+      const permission = permissionForPath(item.href);
+      return !permission || can(permission);
+    }),
+  }));
 
   return (
     <div className="space-y-6">
@@ -62,7 +73,7 @@ export function SettingsShell({ children }: { children: ReactNode }) {
         <nav aria-label="Settings" className="lg:sticky lg:top-24 lg:self-start">
           {/* Mobile: one scrollable row of pills. Desktop: grouped list. */}
           <div className="-mx-4 flex gap-1.5 overflow-x-auto px-4 pb-1 lg:mx-0 lg:block lg:space-y-5 lg:overflow-visible lg:px-0 lg:pb-0">
-            {groups.map((group) => (
+            {visibleGroups.map((group) => (
               <div key={group.label} className="contents lg:block">
                 <p className="mb-2 hidden px-3 text-[10px] font-bold uppercase tracking-[0.16em] text-subtle-foreground lg:block">{group.label}</p>
                 <ul className="contents lg:block lg:space-y-0.5">

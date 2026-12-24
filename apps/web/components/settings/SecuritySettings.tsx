@@ -2,10 +2,9 @@
 
 import Link from "next/link";
 import { useDeferredValue, useMemo, useState } from "react";
-import { Download, KeyRound, Laptop, Lock, LogOut, ShieldCheck, ShieldOff, Smartphone } from "lucide-react";
+import { Download, KeyRound, Laptop, Lock, LogOut, Smartphone } from "lucide-react";
 import { buttonVariants } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
-import { CopyButton } from "@/components/ui/CopyButton";
 import { Dialog } from "@/components/ui/Dialog";
 import { Field, Select, inputClass } from "@/components/ui/Field";
 import { FilterTabs, SearchInput } from "@/components/ui/PageKit";
@@ -14,13 +13,12 @@ import { Switch } from "@/components/ui/Switch";
 import { useHydrated } from "@/components/ui/use-hydrated";
 import { cn } from "@/lib/cn";
 import { downloadFile } from "@/lib/download";
-import { formatDate } from "@/lib/format";
-import { plansById } from "@/lib/settings/plans";
-import { audit, securityStore, sessionStore, useAuditLog, useBilling, useProfile, useSecuritySettings, useSessions } from "@/lib/settings/store";
-import { generateSecret, otpauthUri, recoveryCodes, verifyTotp } from "@/lib/settings/totp";
+import { useCurrentPlan } from "@/lib/use-current-plan";
+import { audit, securityStore, sessionStore, useAuditLog, useSecuritySettings, useSessions } from "@/lib/settings/store";
 import type { AuditCategory } from "@/lib/settings/types";
 import { toast } from "@/lib/toast";
 import { DemoNote, Section, SettingsHeader } from "./SettingsKit";
+import { TwoFactorSection, useTwoFactorStatus } from "./TwoFactorSection";
 
 /* --------------------------------------------------------------------------
  * Helpers
@@ -58,12 +56,11 @@ const categoryLabels: Record<AuditCategory, string> = {
 
 export function SecuritySettings() {
   const security = useSecuritySettings();
-  const billing = useBilling();
+  const plan = useCurrentPlan();
   const [passwordOpen, setPasswordOpen] = useState(false);
-  const [setupOpen, setSetupOpen] = useState(false);
-  const [disableOpen, setDisableOpen] = useState(false);
-  const [codesToShow, setCodesToShow] = useState<string[] | null>(null);
-  const ssoAvailable = plansById[billing.planId].id === "enterprise";
+  const twoFactor = useTwoFactorStatus();
+  const twoFactorEnabled = twoFactor.status?.enabled ?? false;
+  const ssoAvailable = plan?.planCode === "enterprise";
 
   return (
     <>
@@ -86,73 +83,18 @@ export function SecuritySettings() {
         <p className="text-sm text-muted-foreground">Use at least 12 characters with a mix of letters, numbers and symbols. Don&apos;t reuse passwords from other sites.</p>
       </Section>
 
-      <Section
-        title="Two-factor authentication"
-        description="Require a code from an authenticator app in addition to your password."
-        action={
-          <span
-            className={cn(
-              "inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-semibold",
-              security.twoFactorEnabled ? "bg-success-soft text-success" : "bg-amber-500/10 text-amber-700 dark:text-amber-400",
-            )}
-          >
-            {security.twoFactorEnabled ? <ShieldCheck size={13} /> : <ShieldOff size={13} />}
-            {security.twoFactorEnabled ? "Enabled" : "Not enabled"}
-          </span>
-        }
-        footer={
-          security.twoFactorEnabled ? (
-            <>
-              <button
-                type="button"
-                onClick={() => {
-                  const codes = recoveryCodes();
-                  securityStore.update({ recoveryCodesRemaining: codes.length });
-                  audit("security", "Regenerated recovery codes");
-                  setCodesToShow(codes);
-                }}
-                className={buttonVariants({ variant: "secondary", size: "sm" })}
-              >
-                Regenerate recovery codes
-              </button>
-              <button type="button" onClick={() => setDisableOpen(true)} className={buttonVariants({ variant: "ghost", size: "sm", className: "text-danger hover:bg-danger-soft hover:text-danger" })}>
-                Turn off
-              </button>
-            </>
-          ) : (
-            <button type="button" onClick={() => setSetupOpen(true)} className={buttonVariants({ size: "sm" })}>
-              <Smartphone size={14} />
-              Set up authenticator app
-            </button>
-          )
-        }
-      >
-        {security.twoFactorEnabled ? (
-          <dl className="grid gap-4 text-sm sm:grid-cols-2">
-            <div>
-              <dt className="text-xs text-muted-foreground">Authenticator app</dt>
-              <dd className="mt-0.5 font-medium">Added {security.twoFactorEnabledAt ? formatDate(security.twoFactorEnabledAt) : ""}</dd>
-            </div>
-            <div>
-              <dt className="text-xs text-muted-foreground">Recovery codes</dt>
-              <dd className="mt-0.5 font-medium">{security.recoveryCodesRemaining} unused</dd>
-            </div>
-          </dl>
-        ) : (
-          <p className="text-sm text-muted-foreground">Works with Google Authenticator, 1Password, Authy and any app that supports TOTP.</p>
-        )}
-      </Section>
+      <TwoFactorSection {...twoFactor} />
 
       <Section title="Workspace policies" description="Apply to everyone in the workspace. Owners and admins can change them.">
         <ul className="-my-1 divide-y divide-border">
           <li className="flex items-center justify-between gap-4 py-3">
             <div>
               <p className="text-sm font-medium">Require two-factor authentication</p>
-              <p className="text-xs text-muted-foreground">{security.twoFactorEnabled ? "Members without 2FA are asked to set it up at next sign-in." : "Turn on 2FA for your own account first."}</p>
+              <p className="text-xs text-muted-foreground">{twoFactorEnabled ? "Members without 2FA are asked to set it up at next sign-in." : "Turn on 2FA for your own account first."}</p>
             </div>
             <Switch
               checked={security.requireTwoFactor}
-              disabled={!security.twoFactorEnabled && !security.requireTwoFactor}
+              disabled={!twoFactorEnabled && !security.requireTwoFactor}
               onCheckedChange={(requireTwoFactor) => {
                 securityStore.update({ requireTwoFactor });
                 audit("security", requireTwoFactor ? "Required 2FA for all members" : "Stopped requiring 2FA");
@@ -208,14 +150,11 @@ export function SecuritySettings() {
       <AuditLogSection />
 
       <DemoNote>
-        AgentFlow&apos;s demo has no authentication server. Authenticator codes are genuinely verified in your browser, but sign-in, passwords,
-        sessions and policies aren&apos;t enforced — changes are recorded locally and in the audit log. Other sessions are sample data.
+        Two-factor authentication is enforced by the server. Password changes, session management and workspace policies on this page are
+        still a demo: they are recorded locally and aren&apos;t enforced. Other sessions are sample data.
       </DemoNote>
 
       {passwordOpen && <PasswordDialog open={passwordOpen} onOpenChange={setPasswordOpen} />}
-      {setupOpen && <TwoFactorSetup open={setupOpen} onOpenChange={setSetupOpen} />}
-      {disableOpen && <DisableTwoFactor open={disableOpen} onOpenChange={setDisableOpen} />}
-      {codesToShow && <RecoveryCodesDialog codes={codesToShow} onClose={() => setCodesToShow(null)} />}
     </>
   );
 }
@@ -304,181 +243,6 @@ function PasswordDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
           Update
         </button>
       </form>
-    </Dialog>
-  );
-}
-
-/* --------------------------------------------------------------------------
- * Two-factor authentication
- * ------------------------------------------------------------------------ */
-
-function CodeInput({ value, onChange, invalid }: { value: string; onChange: (value: string) => void; invalid?: boolean }) {
-  return (
-    <input
-      inputMode="numeric"
-      autoComplete="one-time-code"
-      maxLength={6}
-      value={value}
-      onChange={(event) => onChange(event.target.value.replace(/\D/g, "").slice(0, 6))}
-      placeholder="123456"
-      aria-label="6-digit code"
-      aria-invalid={invalid ? true : undefined}
-      className={cn(inputClass, "h-12 text-center font-mono text-xl tracking-[0.5em]")}
-    />
-  );
-}
-
-function TwoFactorSetup({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
-  const profile = useProfile();
-  const [secret] = useState(generateSecret);
-  const [code, setCode] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [checking, setChecking] = useState(false);
-  const [codes, setCodes] = useState<string[] | null>(null);
-  const uri = otpauthUri(secret, profile.email);
-
-  const verify = async () => {
-    setChecking(true);
-    setError(null);
-    try {
-      const ok = await verifyTotp(secret, code);
-      if (!ok) {
-        setError("That code didn't match. Check your device's clock and enter the newest code.");
-        return;
-      }
-      const generated = recoveryCodes();
-      securityStore.update({ twoFactorEnabled: true, twoFactorEnabledAt: new Date().toISOString(), twoFactorSecret: secret, recoveryCodesRemaining: generated.length });
-      audit("security", "Enabled two-factor authentication");
-      setCodes(generated);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Couldn't verify the code.");
-    } finally {
-      setChecking(false);
-    }
-  };
-
-  if (codes) return <RecoveryCodesDialog codes={codes} onClose={() => onOpenChange(false)} title="Two-factor authentication is on" />;
-
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={onOpenChange}
-      title="Set up authenticator app"
-      description="Add AgentFlow to your authenticator app with a setup key."
-      footer={
-        <>
-          <button type="button" onClick={() => onOpenChange(false)} className={buttonVariants({ variant: "secondary" })}>
-            Cancel
-          </button>
-          <button type="button" disabled={code.length !== 6 || checking} onClick={() => void verify()} className={buttonVariants()}>
-            {checking ? "Verifying…" : "Verify & turn on"}
-          </button>
-        </>
-      }
-    >
-      <ol className="space-y-5 text-sm">
-        <li>
-          <p className="font-medium">1. In your authenticator app, add an account using this setup key</p>
-          <div className="mt-2 flex items-center gap-2 rounded-xl border border-border bg-muted/60 p-3">
-            <code className="min-w-0 flex-1 break-all font-mono text-sm tracking-wider">{secret.match(/.{1,4}/g)?.join(" ")}</code>
-            <CopyButton value={secret} label="Copy setup key" />
-          </div>
-          <p className="mt-1.5 flex items-center gap-1.5 text-xs text-muted-foreground">
-            Account: {profile.email} · Time-based · 6 digits ·
-            <CopyButton value={uri} label="Copy otpauth link" showLabel className="h-auto px-0 text-xs" />
-          </p>
-        </li>
-        <li>
-          <p className="mb-2 font-medium">2. Enter the 6-digit code it shows</p>
-          <CodeInput value={code} onChange={setCode} invalid={Boolean(error)} />
-          {error && <p className="mt-1.5 text-xs font-medium text-danger">{error}</p>}
-        </li>
-      </ol>
-    </Dialog>
-  );
-}
-
-function DisableTwoFactor({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
-  const security = useSecuritySettings();
-  const [code, setCode] = useState("");
-  const [error, setError] = useState<string | null>(null);
-
-  const disable = async () => {
-    setError(null);
-    try {
-      if (!security.twoFactorSecret || !(await verifyTotp(security.twoFactorSecret, code))) {
-        setError("That code didn't match your authenticator app.");
-        return;
-      }
-      securityStore.update({ twoFactorEnabled: false, twoFactorEnabledAt: null, twoFactorSecret: null, recoveryCodesRemaining: 0, requireTwoFactor: false });
-      audit("security", "Disabled two-factor authentication");
-      toast({ tone: "info", title: "Two-factor authentication turned off" });
-      onOpenChange(false);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Couldn't verify the code.");
-    }
-  };
-
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={onOpenChange}
-      title="Turn off two-factor authentication?"
-      description="Confirm with a current code from your authenticator app."
-      footer={
-        <>
-          <button type="button" onClick={() => onOpenChange(false)} className={buttonVariants({ variant: "secondary" })}>
-            Cancel
-          </button>
-          <button type="button" disabled={code.length !== 6} onClick={() => void disable()} className={buttonVariants({ className: "bg-danger shadow-danger/25 hover:bg-danger/90" })}>
-            Turn off 2FA
-          </button>
-        </>
-      }
-    >
-      <CodeInput value={code} onChange={setCode} invalid={Boolean(error)} />
-      {error && <p className="mt-1.5 text-xs font-medium text-danger">{error}</p>}
-      {security.requireTwoFactor && <p className="mt-3 text-xs text-muted-foreground">The workspace 2FA requirement will be turned off too.</p>}
-    </Dialog>
-  );
-}
-
-function RecoveryCodesDialog({ codes, onClose, title = "New recovery codes" }: { codes: string[]; onClose: () => void; title?: string }) {
-  const text = `AgentFlow recovery codes\nEach code works once.\n\n${codes.join("\n")}\n`;
-  return (
-    <Dialog
-      open
-      onOpenChange={(open) => !open && onClose()}
-      title={title}
-      description="Save these codes somewhere safe. Each one signs you in once if you lose your device."
-      footer={
-        <>
-          <button
-            type="button"
-            onClick={() => {
-              downloadFile("agentflow-recovery-codes.txt", text);
-              toast({ title: "Recovery codes downloaded" });
-            }}
-            className={buttonVariants({ variant: "secondary" })}
-          >
-            <Download size={15} />
-            Download
-          </button>
-          <button type="button" onClick={onClose} className={buttonVariants()}>
-            Done
-          </button>
-        </>
-      }
-    >
-      <div className="relative rounded-xl border border-border bg-muted/60 p-4">
-        <ul className="grid grid-cols-2 gap-x-6 gap-y-1.5 font-mono text-sm">
-          {codes.map((code) => (
-            <li key={code}>{code}</li>
-          ))}
-        </ul>
-        <CopyButton value={codes.join("\n")} label="Copy recovery codes" className="absolute right-2 top-2" />
-      </div>
-      <p className="mt-3 text-xs text-muted-foreground">Previously generated codes no longer work. You won&apos;t be able to see these again.</p>
     </Dialog>
   );
 }

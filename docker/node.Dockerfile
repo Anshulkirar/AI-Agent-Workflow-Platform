@@ -29,6 +29,8 @@ ARG APP
 ENV NODE_ENV=production
 WORKDIR /repo
 COPY --from=builder --chown=node:node /repo .
+# A new named volume copies this folder's owner, so the non-root service can write uploads to it.
+RUN mkdir -p /data/knowledge && chown node:node /data/knowledge
 WORKDIR /repo/apps/${APP}
 USER node
 CMD ["node", "dist/index.js"]

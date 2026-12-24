@@ -1,0 +1,51 @@
+# Central log collection: Alloy reads every container's output into Loki; Grafana searches it.
+# Add to COMPOSE_FILE. See OBSERVABILITY.md.
+
+networks:
+  logging:
+    name: agentflow_logging
+    internal: true
+
+services:
+  loki:
+    image: grafana/loki:3.3.2
+    restart: unless-stopped
+    command: ["-config.file=/etc/loki/config.yml"]
+    volumes:
+      - ./docker/logging/loki.yml:/etc/loki/config.yml:ro
+      - loki-data:/loki
+    networks: [logging]
+
+  alloy:
+    image: grafana/alloy:v1.5.1
+    restart: unless-stopped
+    command: ["run", "--storage.path=/var/lib/alloy/data", "/etc/alloy/config.alloy"]
+    volumes:
+      - ./docker/logging/config.alloy:/etc/alloy/config.alloy:ro
+      # Lets Alloy list containers and read their logs. It is powerful access: publish no port here.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - alloy-data:/var/lib/alloy/data
+    networks: [logging]
+    depends_on: [loki]
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD is required}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - ./docker/logging/datasource.yml:/etc/grafana/provisioning/datasources/loki.yml:ro
+      - grafana-data:/var/lib/grafana
+    # Never public: reach it through an SSH tunnel.
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3001}:3000"
+    # `default` only so the port can be published; `logging` to reach Loki.
+    networks: [default, logging]
+    depends_on: [loki]
+
+volumes:
+  loki-data:
+  alloy-data:
+  grafana-data:

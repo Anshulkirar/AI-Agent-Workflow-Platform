@@ -1,99 +1,61 @@
 "use client";
 
-import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
-import { useAgents } from "@/lib/agents/store";
 import { toast } from "@/lib/toast";
-import { resolveTool, type ResolvedTool } from "@/lib/tools/catalog";
 import { toolStore } from "@/lib/tools/store";
-import { useWorkflows } from "@/lib/workflows/store";
+import type { Tool } from "@/lib/tools/types";
 
-/** Who depends on a tool: agents that list it and workflows with a node for it. */
-export function useToolUsage(toolId: string) {
-  const agents = useAgents().filter((agent) => agent.tools.includes(toolId));
-  const workflows = useWorkflows().filter((workflow) => workflow.graph.nodes.some((node) => node.data.toolId === toolId));
-  return { agents, workflows };
-}
+const failed = (title: string) => (error: unknown) =>
+  toast({ tone: "error", title, description: error instanceof Error ? error.message : "Request failed." });
 
-/** Install, remove and enable/disable actions with confirmations and undo. */
-export function useToolActions() {
-  const router = useRouter();
-  const allAgents = useAgents();
-  const allWorkflows = useWorkflows();
-  const [pendingRemove, setPendingRemove] = useState<ResolvedTool | null>(null);
-  const [removeOpen, setRemoveOpen] = useState(false);
+/** Connection test, enable/disable and disconnect, shared by the list and the detail page. */
+export function useToolActions(onRemoved?: () => void) {
+  const [testing, setTesting] = useState<string | null>(null);
+  const [pending, setPending] = useState<Tool | null>(null);
+  const [open, setOpen] = useState(false);
 
-  const install = (id: string, options: { openAfter?: boolean } = {}) => {
-    const installed = toolStore.install(id);
-    const tool = resolveTool(id, installed);
-    if (!tool) return;
-    if (installed.status === "connected") {
-      toast({ title: `${tool.name} installed`, description: "No setup needed — it's ready for your agents." });
-    } else {
-      toast({
-        title: `${tool.name} installed`,
-        description: "Add your credentials to finish connecting it.",
-        action: options.openAfter ? undefined : { label: "Set up", onClick: () => router.push(`/tools/${id}`) },
-      });
+  const test = async (tool: Tool) => {
+    setTesting(tool.id);
+    try {
+      const result = await toolStore.test(tool.id);
+      toast(
+        result.status === "connected"
+          ? { title: `${tool.name} connected` }
+          : { tone: "error", title: `${tool.name} couldn't connect`, description: result.lastError ?? undefined },
+      );
+    } catch (error) {
+      failed("Couldn't test the connection")(error);
+    } finally {
+      setTesting(null);
     }
-    if (options.openAfter) router.push(`/tools/${id}`);
   };
 
-  const setEnabled = (tool: ResolvedTool, enabled: boolean) => {
-    toolStore.setEnabled(tool.id, enabled);
-    toast({
-      tone: "info",
-      title: enabled ? `${tool.name} enabled` : `${tool.name} disabled`,
-      description: enabled ? "Agents can call this tool again." : "Agents won't be able to call this tool until you re-enable it.",
-    });
+  const setEnabled = (tool: Tool, enabled: boolean) => {
+    toolStore.update(tool.id, { enabled }).catch(failed(`Couldn't ${enabled ? "enable" : "disable"} ${tool.name}`));
   };
 
-  const requestRemove = (tool: ResolvedTool) => {
-    setPendingRemove(tool);
-    setRemoveOpen(true);
+  const requestRemove = (tool: Tool) => {
+    setPending(tool);
+    setOpen(true);
   };
-
-  const dependents = pendingRemove
-    ? {
-        agents: allAgents.filter((agent) => agent.tools.includes(pendingRemove.id)).length,
-        workflows: allWorkflows.filter((workflow) => workflow.graph.nodes.some((node) => node.data.toolId === pendingRemove.id)).length,
-      }
-    : { agents: 0, workflows: 0 };
-
-  const verb = pendingRemove?.isCustom ? "Delete" : "Uninstall";
 
   const dialog = (
     <ConfirmDialog
-      open={removeOpen}
-      onOpenChange={setRemoveOpen}
-      title={`${verb} ${pendingRemove?.name ?? "tool"}?`}
-      description={
-        <>
-          {pendingRemove?.isCustom
-            ? "The tool definition and its credentials will be deleted."
-            : "Its saved credentials will be removed. You can reinstall it from the marketplace."}
-          {(dependents.agents > 0 || dependents.workflows > 0) && (
-            <span className="mt-2 block font-medium text-danger">
-              Used by {dependents.agents} agent{dependents.agents === 1 ? "" : "s"} and {dependents.workflows} workflow
-              {dependents.workflows === 1 ? "" : "s"} — their calls to it will fail.
-            </span>
-          )}
-        </>
-      }
-      confirmLabel={verb}
+      open={open}
+      onOpenChange={setOpen}
+      title={`Disconnect ${pending?.name ?? "tool"}?`}
+      description="Its settings and saved credentials are deleted, and agents using it can no longer call it. This can't be undone."
+      confirmLabel="Disconnect"
       onConfirm={() => {
-        if (!pendingRemove) return;
-        const removed = toolStore.remove(pendingRemove.id);
-        if (!removed) return;
-        if (window.location.pathname !== "/tools") router.push("/tools");
-        toast({
-          title: `${pendingRemove.name} ${pendingRemove.isCustom ? "deleted" : "uninstalled"}`,
-          action: { label: "Undo", onClick: () => toolStore.restore(removed.item, removed.index) },
-        });
+        if (!pending) return;
+        toolStore.remove(pending.id).then(() => {
+          toast({ title: `${pending.name} disconnected` });
+          onRemoved?.();
+        }, failed(`Couldn't disconnect ${pending.name}`));
       }}
     />
   );
 
-  return { install, setEnabled, requestRemove, dialog };
+  return { test, testing, setEnabled, requestRemove, dialog };
 }

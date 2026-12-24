@@ -10,6 +10,8 @@ export type WorkflowTrigger = {
 };
 
 export type WorkflowRecord = {
+  /** Set by the server on items it stores. */
+  ownerId?: string;
   id: string;
   name: string;
   description: string;

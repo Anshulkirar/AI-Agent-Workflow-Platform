@@ -3,6 +3,22 @@ name: agentflow
 networks:
   default:
     name: agentflow_default
+  frontend:
+    name: agentflow_frontend
+  # For monitoring systems only: they reach the gateway's metrics here. No route to the outside.
+  monitoring:
+    name: agentflow_monitoring
+    internal: true
+
+# Shared by the gateway, services and worker to call /internal/* routes. Never given to `web`.
+x-internal-token: &internal-token ${INTERNAL_API_TOKEN:?INTERNAL_API_TOKEN is required}
+
+# Error reporting. An empty SENTRY_DSN turns it off.
+x-reporting: &reporting
+  SENTRY_DSN: ${SENTRY_DSN:-}
+  SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-production}
+  SENTRY_RELEASE: ${SENTRY_RELEASE:-}
+  LOG_LEVEL: ${LOG_LEVEL:-info}
 
 x-app-env: &app-env
   NODE_ENV: production
@@ -13,7 +29,8 @@ x-app-env: &app-env
 
 services:
   postgres:
-    image: postgres:17-alpine
+    # PostgreSQL 17 with the pgvector extension.
+    image: pgvector/pgvector:pg17
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-agentflow}
@@ -37,6 +54,19 @@ services:
       timeout: 5s
       retries: 20
       start_period: 10s
+
+  # Init scripts only run on an empty volume; this gives existing ones the extension too.
+  postgres-extensions:
+    image: pgvector/pgvector:pg17
+    restart: "no"
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    command: ["psql", "-h", "postgres", "-U", "${POSTGRES_USER:-agentflow}", "-d", "${POSTGRES_DB:-agentflow}", "-v", "ON_ERROR_STOP=1", "-f", "/extensions.sql"]
+    volumes:
+      - ./docker/postgres/init/20-pgvector.sql:/extensions.sql:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
 
   redis:
     image: redis:7-alpine
@@ -138,18 +168,38 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      postgres-extensions:
+        condition: service_completed_successfully
 
   # Sole owner of users and sessions. No published port: only the gateway can reach it.
   auth:
     build: *auth-build
     restart: unless-stopped
     environment:
+      <<: *reporting
+      INTERNAL_API_TOKEN: *internal-token
       NODE_ENV: production
       HOST: 0.0.0.0
       PORT: 4001
       AUTH_DATABASE_URL: *auth-db-url
+      TOTP_ENCRYPTION_KEY: ${TOTP_ENCRYPTION_KEY:?TOTP_ENCRYPTION_KEY is required}
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
       BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
+      GATEWAY_SERVICE_URL: http://api:4000
+      PLATFORM_ADMIN_BOOTSTRAP_TOKEN: ${PLATFORM_ADMIN_BOOTSTRAP_TOKEN:-}
+      RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-}
+      RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-}
+      RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-}
+      RAZORPAY_INR_PER_USD: ${RAZORPAY_INR_PER_USD:-83}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      STRIPE_SUCCESS_URL: ${STRIPE_SUCCESS_URL:-http://localhost:3000/settings/billing?payment=success}
+      STRIPE_CANCEL_URL: ${STRIPE_CANCEL_URL:-http://localhost:3000/settings/billing?payment=cancelled}
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:-console}
+      EMAIL_FROM: ${EMAIL_FROM:-notifications@agentflow.local}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      SENDGRID_API_KEY: ${SENDGRID_API_KEY:-}
+      APP_URL: ${APP_URL:-http://localhost:3000}
     depends_on:
       auth-migrate:
         condition: service_completed_successfully
@@ -167,11 +217,16 @@ services:
         APP: workflow
     restart: unless-stopped
     environment:
+      <<: *reporting
+      INTERNAL_API_TOKEN: *internal-token
+      AUTH_SERVICE_URL: http://auth:4001
       NODE_ENV: production
       HOST: 0.0.0.0
       PORT: 4002
       WORKFLOW_DATABASE_URL: postgres://workflow_service:${WORKFLOW_DB_PASSWORD:?WORKFLOW_DB_PASSWORD is required}@postgres:5432/agentflow_workflow
     depends_on:
+      auth:
+        condition: service_healthy
       workflow-migrate:
         condition: service_completed_successfully
     healthcheck:
@@ -188,11 +243,16 @@ services:
         APP: agent
     restart: unless-stopped
     environment:
+      <<: *reporting
+      INTERNAL_API_TOKEN: *internal-token
+      AUTH_SERVICE_URL: http://auth:4001
       NODE_ENV: production
       HOST: 0.0.0.0
       PORT: 4003
       AGENT_DATABASE_URL: postgres://agent_service:${AGENT_DB_PASSWORD:?AGENT_DB_PASSWORD is required}@postgres:5432/agentflow_agent
     depends_on:
+      auth:
+        condition: service_healthy
       agent-migrate:
         condition: service_completed_successfully
     healthcheck:
@@ -209,6 +269,9 @@ services:
         APP: execution
     restart: unless-stopped
     environment:
+      <<: *reporting
+      INTERNAL_API_TOKEN: *internal-token
+      AUTH_SERVICE_URL: http://auth:4001
       NODE_ENV: production
       HOST: 0.0.0.0
       PORT: 4004
@@ -217,6 +280,8 @@ services:
       AGENT_SERVICE_URL: http://agent:4003
       WORKFLOW_SERVICE_URL: http://workflow:4002
     depends_on:
+      auth:
+        condition: service_healthy
       execution-migrate:
         condition: service_completed_successfully
       redis:
@@ -239,6 +304,9 @@ services:
         APP: tools
     restart: unless-stopped
     environment:
+      <<: *reporting
+      INTERNAL_API_TOKEN: *internal-token
+      AUTH_SERVICE_URL: http://auth:4001
       NODE_ENV: production
       HOST: 0.0.0.0
       PORT: 4005
@@ -246,6 +314,8 @@ services:
       TOOL_CREDENTIALS_KEY: ${TOOL_CREDENTIALS_KEY:?TOOL_CREDENTIALS_KEY is required}
       AGENT_SERVICE_URL: http://agent:4003
     depends_on:
+      auth:
+        condition: service_healthy
       tools-migrate:
         condition: service_completed_successfully
       agent:
@@ -264,6 +334,9 @@ services:
         APP: knowledge
     restart: unless-stopped
     environment:
+      <<: *reporting
+      INTERNAL_API_TOKEN: *internal-token
+      AUTH_SERVICE_URL: http://auth:4001
       NODE_ENV: production
       HOST: 0.0.0.0
       PORT: 4006
@@ -271,9 +344,15 @@ services:
       REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379
       KNOWLEDGE_STORAGE_DIR: /data/knowledge
       AGENT_SERVICE_URL: http://agent:4003
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-openai}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+      EMBEDDINGS_BASE_URL: ${EMBEDDINGS_BASE_URL:-}
     volumes:
       - knowledge-data:/data/knowledge
     depends_on:
+      auth:
+        condition: service_healthy
       knowledge-migrate:
         condition: service_completed_successfully
       redis:
@@ -294,9 +373,16 @@ services:
         APP: api
     restart: unless-stopped
     # Not the shared *app-env: the gateway owns no data, so it gets no database URL or LLM keys.
+    networks: [default, frontend, monitoring]
     environment:
+      <<: *reporting
+      INTERNAL_API_TOKEN: *internal-token
       NODE_ENV: production
       PORT: 4000
+      # Scrape http://api:9464/metrics from the monitoring network. Never add 9464 to `ports`.
+      METRICS_HOST: 0.0.0.0
+      METRICS_PORT: 9464
+      METRICS_TOKEN: ${METRICS_TOKEN:?METRICS_TOKEN is required}
       REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379
       AUTH_SERVICE_URL: http://auth:4001
       WORKFLOW_SERVICE_URL: http://workflow:4002
@@ -308,7 +394,7 @@ services:
       WEB_ORIGINS: http://localhost:${WEB_PORT:-3000},http://127.0.0.1:${WEB_PORT:-3000}
       RATE_LIMIT_MAX: ${RATE_LIMIT_MAX:-300}
     ports:
-      - "${API_PORT:-4000}:4000"
+      - "127.0.0.1:${API_PORT:-4000}:4000"
     depends_on:
       redis:
         condition: service_healthy
@@ -337,18 +423,42 @@ services:
       args:
         APP: worker
     restart: unless-stopped
+    # Longer than SHUTDOWN_TIMEOUT_MS, so running jobs can finish or be handed back.
+    stop_grace_period: 35s
     environment:
+      <<: *reporting
+      INTERNAL_API_TOKEN: *internal-token
+      AUTH_SERVICE_URL: http://auth:4001
       NODE_ENV: production
       EXECUTION_DATABASE_URL: postgres://execution_service:${EXECUTION_DB_PASSWORD:?EXECUTION_DB_PASSWORD is required}@postgres:5432/agentflow_execution
+      AUTH_DATABASE_URL: postgres://auth_service:${AUTH_DB_PASSWORD:?AUTH_DB_PASSWORD is required}@postgres:5432/agentflow_auth
       REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379
       KNOWLEDGE_DATABASE_URL: postgres://knowledge_service:${KNOWLEDGE_DB_PASSWORD:?KNOWLEDGE_DB_PASSWORD is required}@postgres:5432/agentflow_knowledge
       WORKFLOW_SERVICE_URL: http://workflow:4002
       AGENT_SERVICE_URL: http://agent:4003
       EXECUTION_SERVICE_URL: http://execution:4004
       TOOLS_SERVICE_URL: http://tools:4005
+      KNOWLEDGE_SERVICE_URL: http://knowledge:4006
+      AGENT_RETRIEVAL_TOP_K: ${AGENT_RETRIEVAL_TOP_K:-5}
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:-console}
+      EMAIL_FROM: ${EMAIL_FROM:-notifications@agentflow.local}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      SENDGRID_API_KEY: ${SENDGRID_API_KEY:-}
+      APP_URL: ${APP_URL:-http://localhost:3000}
+      LLM_MODE: ${LLM_MODE:-live}
+      AGENT_MAX_TOOL_ITERATIONS: ${AGENT_MAX_TOOL_ITERATIONS:-8}
+      AGENT_MAX_TOTAL_TOKENS: ${AGENT_MAX_TOTAL_TOKENS:-100000}
+      KNOWLEDGE_STORAGE_DIR: /data/knowledge
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-openai}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+      EMBEDDINGS_BASE_URL: ${EMBEDDINGS_BASE_URL:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
     volumes:
       - knowledge-data:/data/knowledge
     depends_on:
+      auth:
+        condition: service_healthy
       execution-migrate:
         condition: service_completed_successfully
       knowledge-migrate:
@@ -376,12 +486,20 @@ services:
     build:
       context: .
       dockerfile: docker/web.Dockerfile
+      args:
+        # Built into the browser bundle and the Content-Security-Policy.
+        NEXT_PUBLIC_SENTRY_DSN: ${NEXT_PUBLIC_SENTRY_DSN:-}
+        NEXT_PUBLIC_SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-production}
     restart: unless-stopped
+    networks: [frontend]
     environment:
       NODE_ENV: production
       API_URL: http://api:4000
+      SENTRY_DSN: ${SENTRY_DSN_WEB:-}
+      SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-production}
+      SENTRY_RELEASE: ${SENTRY_RELEASE:-}
     ports:
-      - "${WEB_PORT:-3000}:3000"
+      - "127.0.0.1:${WEB_PORT:-3000}:3000"
     depends_on:
       api:
         condition: service_healthy

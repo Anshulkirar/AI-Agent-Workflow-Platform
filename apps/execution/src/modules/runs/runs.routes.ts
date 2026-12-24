@@ -1,103 +1,123 @@
+import { traceIdForRun } from "@agentflow/observability";
+import { internalHeaders } from "@agentflow/tenancy";
+import { canOnResource, CREDIT_PRICING, type TenantContext, type TenantScope } from "@agentflow/types";
 import type { FastifyInstance } from "fastify";
 import type { Redis } from "ioredis";
 import { z } from "zod";
 import type { Config } from "../../config.js";
-import {
-  conflict,
-  forbidden,
-  notFound,
-  unauthenticated,
-} from "../../errors.js";
+import { conflict, forbidden, notFound } from "../../errors.js";
 import { RunsRepository } from "./runs.repository.js";
-import { createRunSchema, logSchema, retrySchema } from "./runs.schemas.js";
+import { createRunSchema, idempotencyKeySchema, logSchema, retrySchema } from "./runs.schemas.js";
+import { AppError } from "../../errors.js";
 
 const ids = z.object({ id: z.uuid() });
-const userIdSchema = z.uuid();
 const queueKey = "agentflow:execution:queue";
 
+// `request.tenant` is verified by registerTenancy (see app.ts). A run in another organization or
+// workspace is indistinguishable from one that doesn't exist: both are 404.
 export function runsRoutes(
   app: FastifyInstance,
   repository: RunsRepository,
   redis: Redis,
   config: Config,
 ) {
-  app.addHook("preHandler", async (request) => {
-    if (request.url === "/health" || request.url.startsWith("/internal/")) return;
-    const value = request.headers["x-user-id"];
-    const userId = Array.isArray(value) ? value[0] : value;
-    const parsed = userIdSchema.safeParse(userId);
-    if (!parsed.success) throw unauthenticated();
-    request.headers["x-user-id"] = parsed.data;
-  });
+  const findRun = async (tenant: TenantScope, id: string) => {
+    const run = await repository.find(tenant, id);
+    if (!run) throw notFound("Run");
+    return run;
+  };
 
-  app.post("/runs", async (request, reply) => {
-    const userId = String(request.headers["x-user-id"]);
-    const body = createRunSchema.parse(request.body);
-    const rerunOf = body.rerunOf ?? undefined;
-    if (rerunOf) {
-      const rerun = await repository.find(userId, rerunOf);
-      if (!rerun) throw notFound("Run");
+  /** For changes to a run: its starter, or a role that manages everyone's. */
+  const findManageableRun = async (tenant: TenantContext, id: string) => {
+    const run = await findRun(tenant, id);
+    if (!canOnResource(tenant, run.userId, "runs:manage_any")) {
+      throw forbidden("You can only change runs you started.");
     }
+    return run;
+  };
 
-    const ownershipUrl = sourceOwnerUrl(config, body.sourceType, body.sourceId);
-    const ownership = await fetchOwnership(ownershipUrl);
-    if (!ownership)
+  /**
+   * A repeated Idempotency-Key returns the run it already created, so a client retry can never
+   * start (and pay for) a second one.
+   */
+  const findReplay = async (tenant: TenantContext, key: string | undefined, matches: (run: NonNullable<Awaited<ReturnType<RunsRepository["find"]>>>) => boolean) => {
+    if (!key) return null;
+    const run = await repository.findByIdempotencyKey(tenant, key);
+    if (run && !matches(run)) throw conflict("This Idempotency-Key was already used for a different run.");
+    return run;
+  };
+
+  app.post("/runs", { config: { permission: "runs:create" } }, async (request, reply) => {
+    const body = createRunSchema.parse(request.body);
+    const key = idempotencyKeySchema.parse(request.headers["idempotency-key"]);
+    const matches = (run: { source: { type: string; id: string } }) =>
+      run.source.type === body.sourceType && run.source.id === body.sourceId;
+    const replay = await findReplay(request.tenant, key, matches);
+    if (replay) return reply.code(200).send(replay);
+    const rerunOf = body.rerunOf ?? undefined;
+    if (rerunOf) await findRun(request.tenant, rerunOf);
+
+    const source = await findSource(config, request.tenant, body.sourceType, body.sourceId);
+    if (!source)
       throw notFound(body.sourceType === "agent" ? "Agent" : "Workflow");
-    if (ownership.userId !== userId) throw forbidden();
 
-    const run = await repository.create(userId, {
+    await assertCredits(config, request.tenant, body.sourceType);
+
+    const run = await repository.create(request.tenant, {
       ...body,
-      sourceName: ownership.name ?? body.sourceType,
+      sourceName: source.name,
       rerunOf,
+      idempotencyKey: key,
     });
+    if (!run) return reply.code(200).send(await findReplay(request.tenant, key, matches));
     await redis.rpush(queueKey, run.id);
+    request.log.info({ runId: run.id, runTraceId: traceIdForRun(run.id) }, "run queued");
     return reply.code(201).send(run);
   });
 
-  app.get("/runs", async (request) => {
+  app.get("/runs", { config: { permission: "runs:read" } }, async (request) => {
     const query = z.object({
       limit: z.coerce.number().int().min(1).max(200).default(200),
       before: z.string().datetime().optional(),
     }).parse(request.query);
-    return repository.list(String(request.headers["x-user-id"]), query.limit, query.before);
+    return repository.list(request.tenant, query.limit, query.before);
   });
 
-  app.get("/runs/:id/nodes", async (request) => {
+  app.get("/runs/:id/nodes", { config: { permission: "runs:read" } }, async (request) => {
     const { id } = ids.parse(request.params);
-    const userId = String(request.headers["x-user-id"]);
-    if (!(await repository.find(userId, id))) throw await inaccessibleRun(repository, id);
+    await findRun(request.tenant, id);
     return repository.nodeRuns(id);
   });
 
-  app.get("/runs/:id", async (request) => {
+  app.get("/runs/:id", { config: { permission: "runs:read" } }, async (request) => {
     const { id } = ids.parse(request.params);
-    const run = await repository.find(String(request.headers["x-user-id"]), id);
-    if (!run) throw await inaccessibleRun(repository, id);
-    return run;
+    return findRun(request.tenant, id);
   });
 
-  app.post("/runs/:id/cancel", async (request) => {
+  app.post("/runs/:id/cancel", { config: { permission: "runs:create" } }, async (request) => {
     const { id } = ids.parse(request.params);
-    const userId = String(request.headers["x-user-id"]);
-    const existing = await repository.find(userId, id);
-    if (!existing) throw await inaccessibleRun(repository, id);
+    const existing = await findManageableRun(request.tenant, id);
     if (!["queued", "running"].includes(existing.status)) {
       throw conflict("Only queued or running runs can be cancelled.");
     }
-    return (await repository.cancel(userId, id))!;
+    return (await repository.cancel(request.tenant, id))!;
   });
 
-  app.post("/runs/:id/retry", async (request, reply) => {
+  app.post("/runs/:id/retry", { config: { permission: "runs:create" } }, async (request, reply) => {
     const { id } = ids.parse(request.params);
-    const userId = String(request.headers["x-user-id"]);
     const retry = retrySchema.parse(request.body);
-    const original = await repository.find(userId, id);
-    if (!original) throw await inaccessibleRun(repository, id);
+    const key = idempotencyKeySchema.parse(request.headers["idempotency-key"]);
+    const matches = (run: { rerunOf?: string }) => run.rerunOf === id;
+    const replay = await findReplay(request.tenant, key, matches);
+    if (replay) return reply.code(200).send(replay);
+    const original = await findRun(request.tenant, id);
     if (!["failed", "cancelled", "completed"].includes(original.status)) {
       throw conflict("Only finished runs can be retried.");
     }
 
-    const rerun = await repository.create(userId, {
+    await assertCredits(config, request.tenant, original.source.type);
+
+    const rerun = await repository.create(request.tenant, {
       sourceType: original.source.type,
       sourceId: original.source.id,
       sourceName: original.source.name,
@@ -106,16 +126,17 @@ export function runsRoutes(
       timeoutMs: retry.timeoutMs ?? original.timeoutMs,
       maxAttempts: retry.maxAttempts ?? original.maxAttempts,
       rerunOf: id,
+      idempotencyKey: key,
     });
+    if (!rerun) return reply.code(200).send(await findReplay(request.tenant, key, matches));
     await redis.rpush(queueKey, rerun.id);
+    request.log.info({ runId: rerun.id, runTraceId: traceIdForRun(rerun.id), rerunOf: id }, "run queued");
     return reply.code(201).send(rerun);
   });
 
-  app.post("/runs/:id/logs", async (request, reply) => {
+  app.post("/runs/:id/logs", { config: { permission: "runs:create" } }, async (request, reply) => {
     const { id } = ids.parse(request.params);
-    const userId = String(request.headers["x-user-id"]);
-    if (!(await repository.find(userId, id)))
-      throw await inaccessibleRun(repository, id);
+    await findManageableRun(request.tenant, id);
     const body = logSchema.parse(request.body);
     const atMs = await repository.addLog(
       id,
@@ -126,23 +147,35 @@ export function runsRoutes(
     return reply.code(201).send({ runId: id, atMs, ...body });
   });
 
-  app.get("/runs/:id/logs", async (request) => {
+  app.get("/runs/:id/logs", { config: { permission: "runs:read" } }, async (request) => {
     const { id } = ids.parse(request.params);
-    if (!(await repository.find(String(request.headers["x-user-id"]), id))) {
-      throw await inaccessibleRun(repository, id);
-    }
+    await findRun(request.tenant, id);
     return repository.logs(id);
   });
 }
 
-async function inaccessibleRun(repository: RunsRepository, id: string) {
-  const owner = await repository.findOwner(id);
-  if (owner) throw forbidden();
-  return notFound("Run");
+/**
+ * Refuses a run the organization cannot pay for, while the caller is still there to be told.
+ * Nothing is charged here: the worker charges when the run starts, and its check is authoritative.
+ */
+async function assertCredits(config: Config, scope: TenantScope, sourceType: "agent" | "workflow") {
+  const response = await fetch(
+    `${config.AUTH_SERVICE_URL.replace(/\/$/, "")}/internal/usage/${scope.organizationId}`,
+    { headers: internalHeaders(config.INTERNAL_API_TOKEN), signal: AbortSignal.timeout(5000) },
+  );
+  if (!response.ok) throw new AppError(503, "SERVICE_UNAVAILABLE", "Usage metering is temporarily unavailable.");
+  const account = (await response.json()) as { balance_credits: number; period_end: string } | null;
+  const price = CREDIT_PRICING[`${sourceType}_execution`];
+  // A finished period is renewed by the charge itself, so its old balance says nothing.
+  if (account && new Date(account.period_end) > new Date() && account.balance_credits < price) {
+    throw new AppError(402, "PAYMENT_REQUIRED", "Organization credit balance is insufficient.");
+  }
 }
 
-function sourceOwnerUrl(
+/** Asks the owning service for the agent or workflow, limited to the caller's workspace. */
+async function findSource(
   config: Config,
+  scope: TenantScope,
   sourceType: "agent" | "workflow",
   sourceId: string,
 ) {
@@ -150,13 +183,19 @@ function sourceOwnerUrl(
     sourceType === "agent"
       ? config.AGENT_SERVICE_URL
       : config.WORKFLOW_SERVICE_URL;
-  return `${base.replace(/\/$/, "")}/internal/${sourceType === "agent" ? "agents" : "workflows"}/${sourceId}/owner`;
-}
-
-async function fetchOwnership(url: string) {
-  const response = await fetch(url);
+  const response = await fetch(
+    `${base.replace(/\/$/, "")}/internal/${sourceType}s/${sourceId}/lookup`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json", ...internalHeaders(config.INTERNAL_API_TOKEN) },
+      body: JSON.stringify({
+        organizationId: scope.organizationId,
+        workspaceId: scope.workspaceId,
+      }),
+    },
+  );
   if (response.status === 404) return null;
   if (!response.ok)
-    throw new Error(`Ownership service returned ${response.status}`);
-  return (await response.json()) as { userId: string; name?: string };
+    throw new Error(`Source lookup returned ${response.status}`);
+  return (await response.json()) as { name: string };
 }

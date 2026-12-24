@@ -1,4 +1,8 @@
+"use client";
+
+import { Wrench } from "lucide-react";
 import { agentColors, agentIcons, statusMeta, toolsById } from "@/lib/agents/catalog";
+import { useConnectedTools } from "@/lib/agents/store";
 import type { Agent, AgentColor, AgentIconKey, AgentStatus } from "@/lib/agents/types";
 import { cn } from "@/lib/cn";
 
@@ -48,6 +52,7 @@ export function AgentStatusBadge({ status, className }: { status: AgentStatus; c
 
 /** Overlapping icons of an agent's first few tools. */
 export function ToolStack({ agent, max = 4 }: { agent: Pick<Agent, "tools">; max?: number }) {
+  const connected = useConnectedTools().items;
   const shown = agent.tools.slice(0, max);
   const extra = agent.tools.length - shown.length;
   if (!agent.tools.length) {
@@ -57,12 +62,13 @@ export function ToolStack({ agent, max = 4 }: { agent: Pick<Agent, "tools">; max
     <div className="flex items-center -space-x-1.5">
       {shown.map((toolId) => {
         const tool = toolsById.get(toolId);
-        if (!tool) return null;
-        const Icon = tool.icon;
+        const name = tool?.name ?? connected.find((item) => item.id === toolId)?.name;
+        if (!name) return null;
+        const Icon = tool?.icon ?? Wrench;
         return (
           <span
             key={toolId}
-            title={tool.name}
+            title={name}
             className="flex size-6 items-center justify-center rounded-full border-2 border-card bg-muted text-muted-foreground"
           >
             <Icon className="size-3" />

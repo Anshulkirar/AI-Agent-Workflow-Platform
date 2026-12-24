@@ -3,16 +3,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { NodeConfigValue } from "@/lib/agents/types";
 import { TEST_STEPS, simulateTestOutcome, type TestResult, type TestStep } from "@/lib/tools/connection";
-import { toolStore } from "@/lib/tools/store";
 
 const sleep = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
 const idleSteps = (): TestStep[] => TEST_STEPS.map((label) => ({ label, status: "pending" }));
 
 /**
- * Plays a simulated connection test step by step and records the outcome —
- * on the tool install by default, or through `record` (used by integrations).
+ * Plays a simulated connection test step by step and records the outcome through `record`.
+ * Used by integrations; tools are tested by the tools service.
  */
-export function useConnectionTest(toolId: string, toolName: string, record?: (outcome: TestResult) => void) {
+export function useConnectionTest(toolName: string, record: (outcome: TestResult) => void) {
   const [steps, setSteps] = useState<TestStep[]>(idleSteps);
   const [result, setResult] = useState<TestResult | null>(null);
   const [running, setRunning] = useState(false);
@@ -52,11 +51,10 @@ export function useConnectionTest(toolId: string, toolName: string, record?: (ou
 
       setResult(outcome);
       setRunning(false);
-      if (recordRef.current) recordRef.current(outcome);
-      else toolStore.recordTest(toolId, outcome.ok, outcome.message);
+      recordRef.current(outcome);
       return outcome;
     },
-    [toolId, toolName],
+    [toolName],
   );
 
   const reset = useCallback(() => {

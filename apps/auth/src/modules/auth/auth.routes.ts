@@ -1,9 +1,10 @@
 import { isIP } from "node:net";
-import type { AuthResponse, MeResponse } from "@agentflow/types";
+import type { AuthResponse, LoginResponse, MeResponse } from "@agentflow/types";
 import type { FastifyPluginAsync, FastifyRequest } from "fastify";
 import type { Config } from "../../config.js";
 import { unauthenticated } from "../../errors.js";
 import { clearSessionCookie, readSessionToken, setSessionCookie } from "../sessions/session-cookie.js";
+import { loginCodeSchema } from "../two-factor/two-factor.schemas.js";
 import { loginSchema, registerSchema } from "./auth.schemas.js";
 import type { AuthService, SessionContext } from "./auth.service.js";
 
@@ -51,7 +52,23 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (app, { a
     },
     async (request, reply) => {
       const input = loginSchema.parse(request.body);
-      const { user, session } = await auth.login(input, readSessionToken(request), sessionContext(request));
+      const result = await auth.login(input, readSessionToken(request), sessionContext(request));
+      if (result.challengeToken !== undefined) {
+        reply.header("cache-control", "no-store");
+        return { twoFactorRequired: true, challengeToken: result.challengeToken } satisfies LoginResponse;
+      }
+      setSessionCookie(reply, result.session, config);
+      return { user: result.user } satisfies LoginResponse;
+    },
+  );
+
+  // The second step of signing in. Guesses are also limited per challenge and per account.
+  app.post(
+    "/login/2fa",
+    { config: { rateLimit: { max: config.LOGIN_RATE_LIMIT, timeWindow: "15 minutes" } } },
+    async (request, reply) => {
+      const { challengeToken, ...proof } = loginCodeSchema.parse(request.body);
+      const { user, session } = await auth.completeLogin(challengeToken, proof, readSessionToken(request), sessionContext(request));
       setSessionCookie(reply, session, config);
       return { user } satisfies AuthResponse;
     },

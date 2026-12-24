@@ -3,20 +3,18 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
-import { ArrowLeft, Copy, Download, ExternalLink, LoaderCircle, RotateCcw, Share2, Square, Trash2 } from "lucide-react";
+import { ArrowLeft, Copy, Download, ExternalLink, LoaderCircle, RotateCcw, Share2, Square } from "lucide-react";
 import { buttonVariants } from "@/components/ui/button";
 import { Breadcrumbs } from "@/components/ui/Breadcrumbs";
-import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { CopyButton, copyText } from "@/components/ui/CopyButton";
 import { DropdownMenu } from "@/components/ui/DropdownMenu";
 import { useHydrated } from "@/components/ui/use-hydrated";
 import { useNow } from "@/components/ui/use-now";
+import { usePermissions } from "@/lib/organizations/permissions";
 import { cn } from "@/lib/cn";
 import { downloadFile } from "@/lib/download";
 import { formatDuration, triggerLabels } from "@/lib/runs/format";
-import { recordSourceRun } from "@/lib/runs/record";
-import { cancelRun, rerun } from "@/lib/runs/simulator";
-import { runStore, useRun } from "@/lib/runs/store";
+import { cancelRun, isActive, retryRun, useRun } from "@/lib/runs/store";
 import type { Run } from "@/lib/runs/types";
 import { toast } from "@/lib/toast";
 import { RunInputOutput } from "./RunInputOutput";
@@ -30,9 +28,9 @@ import { RunSourceAvatar, RunStatusBadge, sourceHref, useSourceExists } from "./
 
 export function RunDetailsPage({ id, initialTab }: { id: string; initialTab?: RunTab }) {
   const hydrated = useHydrated();
-  const run = useRun(id);
+  const { run, error, missing, reload } = useRun(id);
 
-  if (!hydrated) {
+  if (!hydrated || (!run && !error)) {
     return (
       <div aria-busy="true" aria-label="Loading run" className="space-y-6">
         <div className="h-8 w-56 animate-pulse rounded-lg bg-muted" />
@@ -46,11 +44,23 @@ export function RunDetailsPage({ id, initialTab }: { id: string; initialTab?: Ru
     );
   }
 
+  if (!run && !missing) {
+    return (
+      <div role="alert" className="flex flex-col items-center rounded-2xl border border-dashed border-border px-6 py-20 text-center">
+        <h1 className="text-lg font-semibold">Could not load this run</h1>
+        <p className="mt-1 max-w-sm text-sm text-muted-foreground">{error}</p>
+        <button type="button" onClick={() => void reload()} className={buttonVariants({ variant: "secondary", className: "mt-6" })}>
+          Try again
+        </button>
+      </div>
+    );
+  }
+
   if (!run) {
     return (
       <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-border px-6 py-20 text-center animate-fade-in">
         <h1 className="text-lg font-semibold">Run not found</h1>
-        <p className="mt-1 max-w-sm text-sm text-muted-foreground">It may have been deleted, or the link is incorrect.</p>
+        <p className="mt-1 max-w-sm text-sm text-muted-foreground">It does not exist in this workspace.</p>
         <Link href="/runs" className={buttonVariants({ variant: "secondary", className: "mt-6" })}>
           <ArrowLeft size={16} />
           Back to runs
@@ -59,22 +69,32 @@ export function RunDetailsPage({ id, initialTab }: { id: string; initialTab?: Ru
     );
   }
 
-  return <RunDetails key={run.id} run={run} initialTab={initialTab} />;
+  return (
+    <>
+      {error && (
+        <p role="alert" className="mb-4 rounded-xl border border-danger/30 bg-danger-soft px-4 py-2.5 text-sm text-danger">
+          Live updates are failing: {error} Retrying…
+        </p>
+      )}
+      <RunDetails key={run.id} run={run} initialTab={initialTab} reload={reload} />
+    </>
+  );
 }
 
-function RunDetails({ run, initialTab = "overview" }: { run: Run; initialTab?: RunTab }) {
+function RunDetails({ run, initialTab = "overview", reload }: { run: Run; initialTab?: RunTab; reload: () => Promise<void> }) {
   const router = useRouter();
+  const { can, canOn } = usePermissions();
+  const canStart = can("runs:create");
   const [tab, setTabState] = useState<RunTab>(initialTab);
   const [expanded, setExpanded] = useState<Set<string>>(
     () => new Set(run.steps.filter((step) => step.status === "failed").map((step) => step.id)),
   );
-  const [confirmDelete, setConfirmDelete] = useState(false);
-  const running = run.status === "running";
+  const [busy, setBusy] = useState(false);
+  const running = isActive(run);
   const now = useNow(running, 200);
   const elapsedMs = running ? now - new Date(run.startedAt).getTime() : run.durationMs;
   const sourceExists = useSourceExists(run.source);
   const current = run.steps.find((step) => step.status === "running");
-  const completed = run.steps.filter((step) => step.status === "success").length;
 
   const setTab = (next: RunTab) => {
     setTabState(next);
@@ -89,13 +109,30 @@ function RunDetails({ run, initialTab = "overview" }: { run: Run; initialTab?: R
     setTab("steps");
   };
 
-  const handleRerun = () => {
-    const id = rerun(run, (finished) => {
-      recordSourceRun(finished);
-      toast({ title: "Rerun finished", description: `${finished.id} completed in ${formatDuration(finished.durationMs)}.` });
-    });
-    toast({ tone: "info", title: "Rerun started", description: `${id} is re-executing ${run.source.name}.` });
-    router.push(`/runs/${id}`);
+  const fail = (title: string, error: unknown) =>
+    toast({ tone: "error", title, description: error instanceof Error ? error.message : undefined }, 8000);
+
+  const handleRerun = async () => {
+    setBusy(true);
+    try {
+      const next = await retryRun(run.id);
+      router.push(`/runs/${next.id}`);
+    } catch (error) {
+      fail("Could not start the run again", error);
+      setBusy(false);
+    }
+  };
+
+  const handleCancel = async () => {
+    setBusy(true);
+    try {
+      await cancelRun(run.id);
+      toast({ tone: "info", title: "Run cancelled" });
+    } catch (error) {
+      fail("Could not cancel the run", error);
+    }
+    await reload();
+    setBusy(false);
   };
 
   const share = async () => {
@@ -134,22 +171,17 @@ function RunDetails({ run, initialTab = "overview" }: { run: Run; initialTab?: R
         </div>
 
         <div className="flex items-center gap-2">
-          {running ? (
-            <button
-              type="button"
-              onClick={() => {
-                cancelRun(run.id);
-                toast({ tone: "info", title: "Run cancelled" });
-              }}
-              className={buttonVariants({ variant: "secondary", className: "text-danger" })}
-            >
-              <Square size={14} className="fill-current" />
-              Cancel run
-            </button>
+          {!canStart ? null : running ? (
+            canOn(run.userId, "runs:manage_any") && (
+              <button type="button" onClick={handleCancel} disabled={busy} className={buttonVariants({ variant: "secondary", className: "text-danger" })}>
+                <Square size={14} className="fill-current" />
+                Cancel run
+              </button>
+            )
           ) : (
-            <button type="button" onClick={handleRerun} className={buttonVariants()}>
+            <button type="button" onClick={handleRerun} disabled={busy} className={buttonVariants()}>
               <RotateCcw size={16} />
-              Rerun
+              {run.status === "success" ? "Run again" : "Retry"}
             </button>
           )}
           <button type="button" onClick={share} className={buttonVariants({ variant: "secondary" })}>
@@ -168,8 +200,6 @@ function RunDetails({ run, initialTab = "overview" }: { run: Run; initialTab?: R
               ...(sourceExists
                 ? [{ label: `Open ${run.source.type}`, icon: ExternalLink, onSelect: () => router.push(sourceHref(run.source)) }]
                 : []),
-              "separator" as const,
-              { label: "Delete run", icon: Trash2, danger: true, disabled: running, onSelect: () => setConfirmDelete(true) },
             ]}
           />
         </div>
@@ -180,18 +210,9 @@ function RunDetails({ run, initialTab = "overview" }: { run: Run; initialTab?: R
           <div className="flex items-center justify-between gap-3 text-sm">
             <p className="flex min-w-0 items-center gap-2 font-medium text-primary-soft-foreground">
               <LoaderCircle size={16} className="shrink-0 animate-spin" />
-              <span className="truncate">
-                Step {Math.min(completed + 1, run.steps.length)} of {run.steps.length}
-                {current ? ` · ${current.name}` : ""}
-              </span>
+              <span className="truncate">{run.status === "queued" ? "Queued" : (current?.name ?? "Running")}</span>
             </p>
             <span className="shrink-0 font-semibold tabular-nums text-primary-soft-foreground">{formatDuration(elapsedMs)}</span>
-          </div>
-          <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-card">
-            <div
-              className="h-full rounded-full bg-primary transition-[width] duration-500"
-              style={{ width: `${((completed + (current ? 0.5 : 0)) / run.steps.length) * 100}%` }}
-            />
           </div>
         </div>
       )}
@@ -251,24 +272,6 @@ function RunDetails({ run, initialTab = "overview" }: { run: Run; initialTab?: R
         {tab === "metrics" && <RunMetrics run={run} elapsedMs={elapsedMs} />}
       </div>
 
-      <ConfirmDialog
-        open={confirmDelete}
-        onOpenChange={setConfirmDelete}
-        title={`Delete ${run.id}?`}
-        description="The run, its logs and output will be removed. You can undo right after."
-        confirmLabel="Delete run"
-        onConfirm={() => {
-          const removed = runStore.remove(run.id);
-          router.push("/runs");
-          if (removed) {
-            toast({
-              title: "Run deleted",
-              description: `${run.id} was removed.`,
-              action: { label: "Undo", onClick: () => runStore.restore(removed.item, removed.index) },
-            });
-          }
-        }}
-      />
     </div>
   );
 }

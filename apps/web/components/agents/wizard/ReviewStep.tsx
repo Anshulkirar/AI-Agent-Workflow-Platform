@@ -2,7 +2,9 @@
 
 import type { ReactNode } from "react";
 import { Pencil } from "lucide-react";
-import { knowledgeLabel, modelName, statusMeta, toolsById } from "@/lib/agents/catalog";
+import { modelName, statusMeta } from "@/lib/agents/catalog";
+import { useConnectedTools } from "@/lib/agents/store";
+import { useKnowledgeDocs } from "@/lib/knowledge/store";
 import type { AgentStatus } from "@/lib/agents/types";
 import { cn } from "@/lib/cn";
 import { AgentAvatar } from "../AgentVisuals";
@@ -58,6 +60,9 @@ const statusChoices: { value: AgentStatus; description: string }[] = [
 
 export function ReviewStep({ draft, update, goTo }: StepProps & { goTo: (step: StepId) => void }) {
   const { settings } = draft;
+  const tools = useConnectedTools().items;
+  const docs = useKnowledgeDocs();
+  const nameIn = (list: { id: string; name: string }[]) => (id: string) => list.find((item) => item.id === id)?.name ?? "Unavailable";
 
   return (
     <div className="space-y-4">
@@ -79,10 +84,10 @@ export function ReviewStep({ draft, update, goTo }: StepProps & { goTo: (step: S
 
       <div className="grid gap-4 md:grid-cols-2">
         <Section title={`Tools (${draft.tools.length})`} step="tools" onEdit={goTo}>
-          <Chips items={draft.tools.map((id) => toolsById.get(id)?.name ?? id)} empty="No tools — the agent can only reason." />
+          <Chips items={draft.tools.map(nameIn(tools))} empty="No tools — the agent can only reason." />
         </Section>
         <Section title={`Knowledge (${draft.knowledge.length})`} step="knowledge" onEdit={goTo}>
-          <Chips items={draft.knowledge.map(knowledgeLabel)} empty="No knowledge sources connected." />
+          <Chips items={draft.knowledge.map(nameIn(docs))} empty="No knowledge sources connected." />
         </Section>
       </div>
 

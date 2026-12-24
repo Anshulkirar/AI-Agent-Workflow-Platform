@@ -1,9 +1,14 @@
 node_modules/
+# Uploaded knowledge files (KNOWLEDGE_STORAGE_DIR)
+/storage/
 dist/
 .next/
+# Database dumps (BACKUP_DIR)
+/backups/
 out/
 .turbo/
 *.tsbuildinfo
 .env
 .env.*.local
 npm-debug.log*
+docs/

@@ -1,117 +1,376 @@
+import { createLogger, initErrorReporting, newTraceId, reportError, traceIdForRun, withContext } from "@agentflow/observability";
 import { createPool } from "@agentflow/db";
+import { fetchPublicUrl } from "@agentflow/safe-fetch";
+import { createEntitlementsResolver, createMembershipResolver, internalHeaders, recordUrlSize, storageLimitBytes, storageLimitMessage, tenantHeaders } from "@agentflow/tenancy";
+import { can, type TenantScope } from "@agentflow/types";
 import { Redis } from "ioredis";
 import { z } from "zod";
-import { readFile } from "node:fs/promises";
+import { createLocalStorage } from "@agentflow/storage";
+import { createEmbeddingProvider, toVector } from "@agentflow/embeddings";
+import { backfillEmbeddings } from "./knowledge/backfill.js";
+import { extractFile, normalizeText, splitText, stripHtml } from "./knowledge/extract.js";
+import { fetchAgentDefinition, runAgent } from "./agent-run.js";
+import { createLlmClient } from "./llm/client.js";
+import { createToolsClient } from "./tools-client.js";
+import { createKnowledgeClient } from "./knowledge-client.js";
+import { LlmError } from "./llm/types.js";
+import { emailVariables } from "./email-variables.js";
+import { createMeter, CreditsExhaustedError } from "./metering.js";
+import { createLlmBilling } from "./llm-billing.js";
+import { startConsumers, type Source } from "./consumer.js";
+import { createQueue } from "./queue.js";
+import { executeLocalNode, runGraph, type WorkflowGraph, type WorkflowNode } from "./workflow-engine.js";
+import { beginRun, completeRun, endAttempt, failRun, unfinishedRuns } from "./run-state.js";
 
 const env = z
   .object({
     EXECUTION_DATABASE_URL: z.string().min(1),
+    AUTH_DATABASE_URL: z.string().optional(),
       KNOWLEDGE_DATABASE_URL: z.string().min(1).optional(),
     REDIS_URL: z.string().min(1),
+    INTERNAL_API_TOKEN: z.string().min(32, "INTERNAL_API_TOKEN must contain at least 32 characters"),
+    AUTH_SERVICE_URL: z.string().default("http://127.0.0.1:4001"),
       WORKFLOW_SERVICE_URL: z.string().default("http://127.0.0.1:4002"),
       AGENT_SERVICE_URL: z.string().default("http://127.0.0.1:4003"),
       EXECUTION_SERVICE_URL: z.string().default("http://127.0.0.1:4004"),
       TOOLS_SERVICE_URL: z.string().default("http://127.0.0.1:4005"),
+      KNOWLEDGE_SERVICE_URL: z.string().default("http://127.0.0.1:4006"),
+      AGENT_RETRIEVAL_TOP_K: z.preprocess((value) => value || undefined, z.coerce.number().int().min(1).max(20).default(5)),
       WORKER_CONCURRENT_JOBS: z.coerce.number().int().min(1).max(32).default(4),
+      // A job whose worker is silent this long is given to another one.
+      QUEUE_LEASE_MS: z.preprocess((value) => value || undefined, z.coerce.number().int().min(5000).default(30_000)),
+      QUEUE_MAX_DELIVERIES: z.preprocess((value) => value || undefined, z.coerce.number().int().min(1).max(20).default(3)),
+      // Keep below the container's stop grace period.
+      SHUTDOWN_TIMEOUT_MS: z.preprocess((value) => value || undefined, z.coerce.number().int().min(0).default(25_000)),
+      EMAIL_PROVIDER: z.enum(["console","resend","sendgrid"]).default("console"),
+      EMAIL_FROM: z.string().default("notifications@agentflow.local"),
+      RESEND_API_KEY: z.string().optional(),
+      SENDGRID_API_KEY: z.string().optional(),
+      APP_URL: z.string().default("http://localhost:3000"),
+      // An empty value in .env means "not set".
+      KNOWLEDGE_STORAGE_DIR: z.preprocess((value) => value || undefined, z.string().default("./storage/knowledge")),
+      EMBEDDING_PROVIDER: z.preprocess((value) => value || undefined, z.enum(["openai", "mock"]).default("openai")),
+      EMBEDDING_MODEL: z.preprocess((value) => value || undefined, z.string().optional()),
+      EMBEDDINGS_BASE_URL: z.preprocess((value) => value || undefined, z.string().optional()),
+      LLM_MODE: z.preprocess((value) => value || undefined, z.enum(["live", "mock"]).default("live")),
+      ANTHROPIC_API_KEY: z.string().trim().optional(),
+      OPENAI_API_KEY: z.string().trim().optional(),
+      AGENT_MAX_TOOL_ITERATIONS: z.preprocess((value) => value || undefined, z.coerce.number().int().min(1).max(50).default(8)),
+      AGENT_MAX_TOTAL_TOKENS: z.preprocess((value) => value || undefined, z.coerce.number().int().min(1000).default(100_000)),
   })
   .parse(process.env);
+const log = createLogger("worker");
+initErrorReporting("worker", log);
+/** One event per line: { level, event, ...fields }. */
+function emit({ level, event, ...fields }: { level: string; event: string } & Record<string, unknown>) {
+  log[level === "error" ? "error" : "info"]({ event, ...fields }, event);
+}
+const llm = createLlmClient({
+  mode: env.LLM_MODE,
+  anthropicApiKey: env.ANTHROPIC_API_KEY,
+  openaiApiKey: env.OPENAI_API_KEY,
+});
+const { meter, chargeRun, chargeToolCall } = createMeter(env.AUTH_SERVICE_URL, env.INTERNAL_API_TOKEN);
+const tools = createToolsClient(env.TOOLS_SERVICE_URL, env.INTERNAL_API_TOKEN);
+const knowledge = createKnowledgeClient(env.KNOWLEDGE_SERVICE_URL, env.INTERNAL_API_TOKEN);
+const resolveMembership = createMembershipResolver(env.AUTH_SERVICE_URL, env.INTERNAL_API_TOKEN);
+const resolveEntitlements = createEntitlementsResolver(env.AUTH_SERVICE_URL, env.INTERNAL_API_TOKEN);
 const db = createPool(env.EXECUTION_DATABASE_URL);
+const authDb = env.AUTH_DATABASE_URL ? createPool(env.AUTH_DATABASE_URL) : null;
 const knowledgeDb = env.KNOWLEDGE_DATABASE_URL ? createPool(env.KNOWLEDGE_DATABASE_URL) : null;
+const embedder = createEmbeddingProvider({
+  provider: env.EMBEDDING_PROVIDER,
+  apiKey: env.OPENAI_API_KEY,
+  model: env.EMBEDDING_MODEL,
+  baseUrl: env.EMBEDDINGS_BASE_URL,
+});
+const knowledgeFiles = createLocalStorage(env.KNOWLEDGE_STORAGE_DIR);
+const llmBilling = createLlmBilling(db, env.AUTH_SERVICE_URL, env.INTERNAL_API_TOKEN);
+// Re-sends model usage that could not be billed when it happened.
+let flushing = false;
+setInterval(() => {
+  if (flushing) return;
+  flushing = true;
+  llmBilling.flush()
+    .catch((error) => emit({ level: "error", event: "llm_billing_flush_failed", error: error instanceof Error ? error.message : String(error) }))
+    .finally(() => { flushing = false; });
+}, 30_000).unref();
 const redis = new Redis(env.REDIS_URL, { maxRetriesPerRequest: null });
-const queue = "agentflow:execution:queue";
-const knowledgeQueue = "agentflow:knowledge:queue";
-let stopping = false;
-const consumers = new Set<Promise<void>>();
+const queueOptions = { leaseMs: env.QUEUE_LEASE_MS, maxDeliveries: env.QUEUE_MAX_DELIVERIES };
+const executionQueue = createQueue(redis, "agentflow:execution:queue", queueOptions);
+const knowledgeQueue = createQueue(redis, "agentflow:knowledge:queue", queueOptions);
+const emailQueue = createQueue(redis, "agentflow:notifications:email", queueOptions);
+emit({ level: "info", event: "worker_started", concurrency: env.WORKER_CONCURRENT_JOBS, llmMode: env.LLM_MODE });
 
-console.log(JSON.stringify({ level: "info", event: "worker_started", concurrency: env.WORKER_CONCURRENT_JOBS }));
-for (let index = 0; index < env.WORKER_CONCURRENT_JOBS; index++) {
-  consumers.add(consume());
+// Chunks indexed before pgvector, or with another model, are not searchable until embedded again.
+if (knowledgeDb) {
+  backfillEmbeddings(knowledgeDb, embedder).then(
+    (chunks) => chunks && emit({ level: "info", event: "embeddings_backfilled", chunks }),
+    // Retried at the next start.
+    (error) => emit({ level: "error", event: "embedding_backfill_failed", error: error instanceof Error ? error.message : String(error) }),
+  );
 }
 
-async function consume(): Promise<void> {
-  while (!stopping) {
+if (authDb) {
+  const notificationPoll = setInterval(async () => {
     try {
-      const job = await redis.brpop(queue, knowledgeQueue, 5);
-      if (!job) continue;
-      const startedAt = Date.now();
-      if (job[0] === queue) await execute(job[1]);
-      else if (knowledgeDb) await processKnowledge(job[1]);
-      console.log(JSON.stringify({ level: "info", event: "job_completed", queue: job[0], durationMs: Date.now() - startedAt }));
+      await authDb.query(
+        `UPDATE notification_outbox SET status='pending',updated_at=now()
+         WHERE status='processing' AND updated_at < now()-interval '15 minutes'`,
+      );
+      const pending = await authDb.query<{ id: string }>(
+        `SELECT id FROM notification_outbox
+         WHERE status='pending' AND next_attempt_at<=now()
+         ORDER BY created_at LIMIT 100`,
+      );
+      if (pending.rows.length) await redis.rpush(emailQueue.name, ...pending.rows.map((row) => row.id));
+      await authDb.query(
+        `INSERT INTO notification_outbox (dedupe_key,recipient_email,recipient_name,template,subject,variables)
+         SELECT 'renewal_reminder:' || s.organization_id || ':' || s.current_period_end::date,
+                u.email,u.name,'renewal_reminder','Subscription renewal reminder','{}'::jsonb
+         FROM organization_subscriptions s
+         JOIN memberships m ON m.organization_id=s.organization_id AND m.role IN ('owner','admin')
+         JOIN users u ON u.id=m.user_id
+         WHERE s.status='active' AND s.current_period_end BETWEEN now() AND now()+interval '7 days'
+         ON CONFLICT (recipient_email,dedupe_key) DO NOTHING`,
+      );
     } catch (error) {
-      console.error(JSON.stringify({ level: "error", event: "worker_error", error: error instanceof Error ? error.message : String(error) }));
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+      emit({ level:"error", event:"notification_poll_failed", error:error instanceof Error ? error.message : String(error) });
+    }
+  }, 2000);
+  notificationPoll.unref();
+}
+
+async function processEmail(id: string) {
+  if (!authDb) return;
+  const claimed = await authDb.query<{
+    id: string; recipient_email: string; recipient_name: string; template: string; subject: string; variables: Record<string, unknown>; locale: string; attempts: number; max_attempts: number;
+  }>(
+    `UPDATE notification_outbox SET status='processing',attempts=attempts+1,updated_at=now()
+     WHERE id=$1 AND status='pending'
+     RETURNING id,recipient_email,recipient_name,template,subject,variables,locale,attempts,max_attempts`,
+    [id],
+  );
+  const notification = claimed.rows[0];
+  if (!notification) return;
+  try {
+    const variables = await emailVariables(notification, {
+      url: env.AUTH_SERVICE_URL,
+      headers: internalHeaders(env.INTERNAL_API_TOKEN),
+    });
+    if (!variables) {
+      await authDb.query(
+        "UPDATE notification_outbox SET status='failed',failed_at=now(),updated_at=now(),last_error='No longer valid' WHERE id=$1",
+        [id],
+      );
+      return;
+    }
+    const body = renderEmail(notification.template, variables, notification.locale);
+    await sendEmail(notification.recipient_email, notification.recipient_name, notification.subject, body);
+    await authDb.query(
+      "UPDATE notification_outbox SET status='sent',sent_at=now(),updated_at=now(),last_error=NULL WHERE id=$1",
+      [id],
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Email delivery failed";
+    const attempts = notification.attempts;
+    if (attempts >= notification.max_attempts) {
+      await authDb.query(
+        "UPDATE notification_outbox SET status='failed',failed_at=now(),updated_at=now(),last_error=$2 WHERE id=$1",
+        [id, message],
+      );
+    } else {
+      const delaySeconds = Math.min(3600, 30 * (2 ** (attempts - 1)));
+      await authDb.query(
+        "UPDATE notification_outbox SET status='pending',next_attempt_at=now()+make_interval(secs=>$2),updated_at=now(),last_error=$3 WHERE id=$1",
+        [id, delaySeconds, message],
+      );
     }
   }
 }
 
-async function execute(id: string) {
+function renderEmail(template: string, variables: Record<string, unknown>, locale: string) {
+  const templates: Record<string, string> = {
+    welcome: "Welcome to AgentFlow, {{name}}.",
+    organization_invitation: "You have been invited to join {{organization}} as {{role}}. Open your invitation in AgentFlow.",
+    password_reset: "Reset your AgentFlow password: {{resetUrl}}\n\nThe link works once and expires one hour after you asked for it. If you didn't ask, ignore this email.",
+    subscription_activated: "Your {{planCode}} subscription is active.",
+    subscription_cancelled: "Your subscription cancellation has been requested.",
+    subscription_reactivated: "Your subscription has been reactivated.",
+    payment_successful: "Your payment of {{amount}} {{currency}} was successful.",
+    payment_failed: "Your payment could not be processed.",
+    low_credits: "Your organization has {{balance}} credits remaining.",
+    usage_limit: "Your organization usage limit has been reached.",
+    renewal_reminder: "Your subscription renews soon.",
+  };
+  const indian: Record<string, string> = {
+    welcome: "AgentFlow में आपका स्वागत है, {{name}}.",
+    password_reset: "अपना AgentFlow पासवर्ड रीसेट करें: {{resetUrl}}",
+    subscription_activated: "आपका {{planCode}} सब्सक्रिप्शन सक्रिय है.",
+    payment_successful: "{{amount}} {{currency}} का आपका भुगतान सफल हुआ.",
+  };
+  const localized = locale.toLowerCase().startsWith("hi") ? indian : templates;
+  const text = localized[template] ?? templates[template] ?? "Notification from AgentFlow";
+  return text.replace(/\{\{(\w+)\}\}/g, (_match, key: string) => String(variables[key] ?? ""));
+}
+
+async function sendEmail(to: string, name: string, subject: string, text: string) {
+  if (env.EMAIL_PROVIDER === "console") {
+  // The text can hold secrets such as reset links, so only a development worker prints it.
+    console.log(JSON.stringify({ level:"info", event:"email_console", to, subject, ...(process.env.NODE_ENV !== "production" && { text }) }));
+    return;
+  }
+  const recipient = name ? `${name} <${to}>` : to;
+  if (env.EMAIL_PROVIDER === "resend") {
+    if (!env.RESEND_API_KEY) throw new Error("RESEND_API_KEY is not configured");
+    const response = await fetch("https://api.resend.com/emails", {
+      method:"POST",
+      headers:{ authorization:`Bearer ${env.RESEND_API_KEY}`, "content-type":"application/json" },
+      body:JSON.stringify({ from:env.EMAIL_FROM, to:[recipient], subject, text }),
+    });
+    if (!response.ok) throw new Error(`Resend returned ${response.status}`);
+    return;
+  }
+  if (!env.SENDGRID_API_KEY) throw new Error("SENDGRID_API_KEY is not configured");
+  const response = await fetch("https://api.sendgrid.com/v3/mail/send", {
+    method:"POST",
+    headers:{ authorization:`Bearer ${env.SENDGRID_API_KEY}`, "content-type":"application/json" },
+    body:JSON.stringify({ from:{ email:env.EMAIL_FROM }, personalizations:[{ to:[{ email:to, name:name || undefined }] }], subject, content:[{ type:"text/plain", value:text }] }),
+  });
+  if (!response.ok) throw new Error(`SendGrid returned ${response.status}`);
+}
+
+const sources: Source[] = [
+  {
+    queue: executionQueue,
+    handle: (id) => withContext({ runId: id, traceId: traceIdForRun(id) }, () => execute(id)),
+    onDead: async (id) => {
+      const message = "The run could not be processed after repeated attempts.";
+      if (await failRun(db, id, message, "DEAD_LETTERED")) await addLog(id, "error", message);
+    },
+  },
+];
+// A queue this worker cannot serve is left for one that can.
+if (knowledgeDb) {
+  sources.push({
+    queue: knowledgeQueue,
+    handle: (id) => withContext({ jobId: id, traceId: newTraceId() }, () => processKnowledge(id)),
+    onDead: async (id) => {
+      await knowledgeDb.query("UPDATE knowledge_sources SET status = 'failed', error_message = 'Processing failed repeatedly.', updated_at = now() WHERE id = $1 AND status <> 'ready'", [id]);
+    },
+  });
+}
+if (authDb) {
+  sources.push({
+    queue: emailQueue,
+    handle: (id) => withContext({ jobId: id, traceId: newTraceId() }, () => processEmail(id)),
+    onDead: async (id) => {
+      await authDb.query("UPDATE notification_outbox SET status = 'failed', failed_at = now(), updated_at = now(), last_error = 'Delivery failed repeatedly' WHERE id = $1 AND status <> 'sent'", [id]);
+    },
+  });
+}
+const consumers = startConsumers(sources, {
+  concurrency: env.WORKER_CONCURRENT_JOBS,
+  log: (level, event, fields) => emit({ level, event, ...fields }),
+});
+
+// Catches runs that were saved but never reached the queue.
+const sweep = async () => {
+  try {
+    for (const id of await unfinishedRuns(db)) {
+      if (await executionQueue.ensure(id)) emit({ level: "info", event: "run_requeued", id });
+    }
+  } catch (error) {
+    emit({ level: "error", event: "run_sweep_failed", error: error instanceof Error ? error.message : String(error) });
+  }
+};
+setInterval(sweep, 60_000).unref();
+void sweep();
+
+async function execute(id: string): Promise<"retry" | void> {
   const run = await db.query<{
     timeout_ms: number;
-    status: string;
-    attempt: number;
-    max_attempts: number;
     source_type: string;
     source_id: string;
     input: unknown;
     user_id: string;
+    organization_id: string;
+    workspace_id: string;
   }>(
-    "SELECT timeout_ms, status, attempt, max_attempts, source_type, source_id, input, user_id FROM execution_runs WHERE id = $1",
+    "SELECT timeout_ms, source_type, source_id, input, user_id, organization_id, workspace_id FROM execution_runs WHERE id = $1",
     [id],
   );
   const row = run.rows[0];
-  if (!row || row.status === "cancelled") return;
-
-  await db.query(
-    "UPDATE execution_runs SET status = 'running', attempt = attempt + 1, started_at = COALESCE(started_at, now()), updated_at = now() WHERE id = $1 AND status IN ('queued', 'running')",
-    [id],
-  );
+  if (!row) return;
+  const started = await beginRun(db, id, env.QUEUE_MAX_DELIVERIES);
+  if (!started) return;
+  if ("failed" in started) {
+    await addLog(id, "error", started.failed);
+    return;
+  }
+  const { attempt } = started;
   await addLog(id, "info", "Execution started");
 
   try {
-    const currentStatus = await db.query<{ status: string }>("SELECT status FROM execution_runs WHERE id=$1", [id]);
-    if (currentStatus.rows[0]?.status === "cancelled") return;
+    // The job may have waited in the queue: whoever started it must still be allowed to run things here.
+    const tenant = { userId: row.user_id, organizationId: row.organization_id, workspaceId: row.workspace_id };
+    const membership = await resolveMembership(tenant.userId, {
+      organizationId: tenant.organizationId,
+      workspaceId: tenant.workspaceId,
+    });
+    if (!membership || !can(membership.role, "runs:create")) {
+      throw new Error("The user who started this run no longer has access to the workspace");
+    }
+    await chargeRun(tenant, id, row.source_type === "workflow" ? "workflow" : "agent");
     const output = row.source_type === "workflow"
-      ? await executeWorkflow(id, row.source_id, row.input, row.user_id, row.timeout_ms)
-      : await simulateExecution(row.timeout_ms);
-    const completionStatus = await db.query<{ status: string }>("SELECT status FROM execution_runs WHERE id=$1", [id]);
-    if (completionStatus.rows[0]?.status === "cancelled") return;
-    await db.query(
-      `UPDATE execution_runs SET status = 'completed', output = $2, completed_at = now(),
-       duration_ms = GREATEST(0, EXTRACT(EPOCH FROM (now() - COALESCE(started_at, now()))) * 1000)::integer, updated_at = now()
-       WHERE id = $1 AND status = 'running'`,
-      [id, JSON.stringify(output)],
-    );
-    const finalStatus = await db.query<{ status: string }>("SELECT status FROM execution_runs WHERE id=$1", [id]);
-    if (finalStatus.rows[0]?.status === "completed") await addLog(id, "success", "Execution completed");
+      ? await executeWorkflow(id, row.source_id, row.input, tenant, row.timeout_ms)
+      : await runAgent(
+          {
+            db,
+            llm,
+            tools,
+            knowledge: { client: knowledge, topK: env.AGENT_RETRIEVAL_TOP_K },
+            addLog,
+            saveToolStep: (runId, step) =>
+              saveNodeRun(runId, { id: step.id, data: { kind: "tool", label: step.name } }, step.status, step.input, step.output, step.error, 1, 1),
+            beforeToolCall: (runId, callNumber) => chargeToolCall(tenant, runId, callNumber),
+            billing: {
+              assertCredits: () => llmBilling.assertCredits(tenant.organizationId),
+              record: (runId, stepId, call) => llmBilling.record(tenant, runId, stepId, call),
+            },
+            limits: { maxToolIterations: env.AGENT_MAX_TOOL_ITERATIONS, maxTotalTokens: env.AGENT_MAX_TOTAL_TOKENS },
+          },
+          { runId: id, tenant },
+          await fetchAgentDefinition(env.AGENT_SERVICE_URL, env.INTERNAL_API_TOKEN, row.source_id, tenant),
+          row.input,
+          row.timeout_ms,
+        );
+    if (await completeRun(db, id, attempt, output)) await addLog(id, "success", "Execution completed");
   } catch (error) {
-    const caughtStatus = await db.query<{ status: string }>("SELECT status FROM execution_runs WHERE id=$1", [id]);
-    if (caughtStatus.rows[0]?.status === "cancelled") return;
     const message = error instanceof Error ? error.message : "Execution failed";
-    const current = await db.query<{ attempt: number; max_attempts: number }>(
-      "SELECT attempt, max_attempts FROM execution_runs WHERE id = $1",
-      [id],
-    );
-    const retry =
-      current.rows[0] && current.rows[0].attempt < current.rows[0].max_attempts;
-    await db.query(
-      retry
-        ? "UPDATE execution_runs SET status = 'queued', error_message = $2, updated_at = now() WHERE id = $1"
-        : "UPDATE execution_runs SET status = 'failed', error_message = $2, completed_at = now(), updated_at = now() WHERE id = $1",
-      [id, message],
-    );
+    // Running again cannot fix a bad key or a rejected request.
+    const unpaid = error instanceof CreditsExhaustedError;
+    const permanent = unpaid || (error instanceof LlmError && !error.retryable);
+    const code = unpaid ? "PAYMENT_REQUIRED" : error instanceof LlmError ? error.code : null;
+    const outcome = await endAttempt(db, id, attempt, message, code, permanent);
+    if (!outcome) return; // cancelled, or another worker has taken the run over
+    // Everything needed to find and reproduce the failure, without the run's input or output.
+    const context = {
+      runId: id,
+      sourceType: row.source_type,
+      sourceId: row.source_id,
+      organizationId: row.organization_id,
+      workspaceId: row.workspace_id,
+      attempt,
+      outcome,
+      code: code ?? "EXECUTION_FAILED",
+    };
+    log.error({ err: error, event: "run_failed", ...context }, "run_failed");
+    // Running out of credits is the customer's state, not a fault; retries are reported once, at the end.
+    if (outcome === "failed" && !unpaid) reportError(error, context);
     await addLog(id, "error", message);
-    if (retry) await redis.rpush(queue, id);
+    if (outcome === "retry") return "retry";
   }
-}
-
-async function simulateExecution(timeoutMs: number) {
-  await Promise.race([
-    new Promise<void>((resolve) => setTimeout(resolve, 100)),
-    new Promise<never>((_resolve, reject) =>
-      setTimeout(() => reject(new Error("Execution timed out")), timeoutMs),
-    ),
-  ]);
-  return { status: "ok", completedAt: new Date().toISOString() };
 }
 
 async function addLog(id: string, level: string, message: string) {
@@ -130,47 +389,71 @@ async function processKnowledge(id: string) {
     source_url: string | null;
     text_content: string | null;
     status: string;
-  }>("SELECT type, file_kind, storage_path, source_url, text_content, status FROM knowledge_sources WHERE id = $1", [id]);
+    organization_id: string;
+    workspace_id: string;
+  }>("SELECT type, file_kind, storage_path, source_url, text_content, status, organization_id, workspace_id FROM knowledge_sources WHERE id = $1", [id]);
   const source = sourceResult.rows[0];
   if (!source || source.status === "ready") return;
+  const owner = { organizationId: source.organization_id, workspaceId: source.workspace_id };
 
   try {
+    await meter(owner, "document_processing", 1, `knowledge-document:${id}`);
     await knowledgeDb.query(
       "UPDATE knowledge_sources SET status = 'processing', attempts = attempts + 1, stage = CASE WHEN type = 'file' THEN 'parsing' WHEN type = 'url' THEN 'crawling' ELSE 'chunking' END, progress = 10, updated_at = now() WHERE id = $1",
       [id],
     );
     let text = source.text_content ?? "";
+    let pages: number | null = null;
     if (source.type === "url") {
-      const response = await fetch(source.source_url!);
-      if (!response.ok) throw new Error(`Unable to fetch URL (${response.status})`);
-      text = stripHtml(await response.text());
-    } else if (source.type === "file") {
-      if (!["txt", "md", "csv", "json", "html"].includes(source.file_kind ?? "")) {
-        throw new Error(`Text extraction for ${source.file_kind ?? "this file type"} requires a document parser; the source is stored securely and can be processed when that parser is configured.`);
-      }
-      text = await readFile(source.storage_path!, "utf8");
-      if (source.file_kind === "html") text = stripHtml(text);
+      // The URL is user input: only public addresses, on every redirect.
+      text = stripHtml((await fetchPublicUrl(source.source_url!)).body);
+      const plan = await resolveEntitlements(owner.organizationId);
+      const size = { id, workspaceId: owner.workspaceId, bytes: Buffer.byteLength(text), maxBytes: storageLimitBytes(plan) };
+      if (!(await recordUrlSize(knowledgeDb, size))) throw new Error(storageLimitMessage(plan));
     }
-    text = text.trim();
+    if (source.type === "file") {
+      const data = await knowledgeFiles.get(source.storage_path!).catch(() => {
+        throw new Error("The uploaded file is missing from storage. Delete this source and upload it again.");
+      });
+      const extracted = await extractFile(source.file_kind ?? "", data);
+      text = extracted.text;
+      pages = extracted.pages ?? null;
+    } else {
+      text = normalizeText(text);
+    }
     if (!text) throw new Error("No text could be extracted from the source.");
 
     await knowledgeDb.query("UPDATE knowledge_sources SET stage = 'chunking', progress = 45, updated_at = now() WHERE id = $1", [id]);
-    const chunks = splitText(text, 800, 100);
-    await knowledgeDb.query("DELETE FROM knowledge_chunks WHERE source_id = $1", [id]);
+    const chunks = splitText(text);
     await knowledgeDb.query("UPDATE knowledge_sources SET stage = 'embedding', progress = 75, updated_at = now() WHERE id = $1", [id]);
-    for (let index = 0; index < chunks.length; index++) {
-      await knowledgeDb.query(
-        "INSERT INTO knowledge_chunks (source_id, chunk_index, content, token_count, embedding) VALUES ($1,$2,$3,$4,$5)",
-        [id, index, chunks[index]!, Math.max(1, Math.round(chunks[index]!.length / 4)), JSON.stringify(embed(chunks[index]!))],
-      );
+    // Before the transaction, so no connection is held while the provider answers.
+    const vectors = await embedder.embed(chunks);
+    // All chunks or none: a failure part-way must not leave half a document searchable.
+    const client = await knowledgeDb.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("DELETE FROM knowledge_chunks WHERE source_id = $1", [id]);
+      for (let index = 0; index < chunks.length; index++) {
+        await client.query(
+          "INSERT INTO knowledge_chunks (source_id, chunk_index, content, token_count, embedding, embedding_model) VALUES ($1,$2,$3,$4,$5,$6)",
+          [id, index, chunks[index]!, Math.max(1, Math.round(chunks[index]!.length / 4)), toVector(vectors[index]!), embedder.model],
+        );
+      }
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
     }
     await knowledgeDb.query(
       `UPDATE knowledge_sources SET status = 'ready', stage = 'indexing', progress = 100,
-       chunk_count = $2, token_count = $3, preview = $4, processed_at = now(),
+       chunk_count = $2, token_count = $3, preview = $4, pages = $5, processed_at = now(),
        error_message = NULL, updated_at = now() WHERE id = $1`,
-      [id, chunks.length, Math.max(1, Math.round(text.length / 4)), text.slice(0, 2000)],
+      [id, chunks.length, Math.max(1, Math.round(text.length / 4)), text.slice(0, 2000), pages],
     );
     await knowledgeDb.query("UPDATE knowledge_sources SET stage = NULL, updated_at = now() WHERE id = $1", [id]);
+    await meter(owner, "knowledge_storage", Math.max(1, Math.ceil(Buffer.byteLength(text, "utf8") / (1024 * 1024))), `knowledge-storage:${id}`);
   } catch (error) {
     const message = error instanceof Error ? error.message : "Knowledge processing failed";
     await knowledgeDb.query(
@@ -180,164 +463,42 @@ async function processKnowledge(id: string) {
   }
 }
 
-function stripHtml(html: string) {
-  return html.replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<[^>]+>/g, " ").replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&")
-    .replace(/\s+/g, " ").trim();
-}
+type RunTenant = TenantScope & { userId: string };
 
-function splitText(text: string, size: number, overlap: number) {
-  const chunks: string[] = [];
-  for (let start = 0; start < text.length; start += size - overlap) {
-    chunks.push(text.slice(start, start + size).trim());
-    if (start + size >= text.length) break;
-  }
-  return chunks.filter(Boolean);
-}
-
-function embed(text: string) {
-  const vector = new Array<number>(64).fill(0);
-  for (const token of text.toLowerCase().match(/[a-z0-9]+/g) ?? []) {
-    let hash = 0;
-    for (let index = 0; index < token.length; index++) {
-      hash = ((hash << 5) - hash + token.charCodeAt(index)) | 0;
-    }
-    const bucket = ((hash % 64) + 64) % 64;
-    vector[bucket] = (vector[bucket] ?? 0) + 1;
-  }
-  const length = Math.sqrt(vector.reduce((sum, value) => sum + value * value, 0));
-  return length ? vector.map((value) => value / length) : vector;
-}
-
-type WorkflowNode = {
-  id: string;
-  data: {
-    kind: string;
-    label?: string;
-    toolId?: string;
-    config?: Record<string, unknown>;
-  };
-};
-type WorkflowGraph = {
-  nodes: WorkflowNode[];
-  edges: Array<{
-    id: string;
-    source: string;
-    target: string;
-    sourceHandle?: string | null;
-    label?: string;
-  }>;
-};
-
-async function executeWorkflow(runId: string, workflowId: string, input: unknown, userId: string, timeoutMs: number) {
-  const response = await fetch(`${env.WORKFLOW_SERVICE_URL.replace(/\/$/, "")}/internal/workflows/${workflowId}`);
+async function executeWorkflow(runId: string, workflowId: string, input: unknown, tenant: RunTenant, timeoutMs: number) {
+  const response = await fetch(`${env.WORKFLOW_SERVICE_URL.replace(/\/$/, "")}/internal/workflows/${workflowId}/lookup`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...internalHeaders(env.INTERNAL_API_TOKEN) },
+    body: JSON.stringify({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId }),
+  });
   if (!response.ok) throw new Error(`Workflow source returned ${response.status}`);
-  const workflow = await response.json() as { graph: WorkflowGraph; userId: string };
-  if (workflow.userId !== userId) throw new Error("Workflow ownership mismatch");
-  const graph = workflow.graph;
-  const nodeById = new Map(graph.nodes.map((node) => [node.id, node]));
-  const dependencies = new Map(graph.nodes.map((node) => [node.id, [] as string[]]));
-  const successors = new Map(graph.nodes.map((node) => [node.id, [] as string[]]));
-  for (const edge of graph.edges) {
-    if (!nodeById.has(edge.source) || !nodeById.has(edge.target)) throw new Error("Workflow edge references an unknown node");
-    dependencies.get(edge.target)!.push(edge.source);
-    successors.get(edge.source)!.push(edge.target);
-  }
-
-  const outputs = new Map<string, unknown>();
-  const pending = new Set(nodeById.keys());
-  const completed = new Set<string>();
-  outputs.set("__input", input ?? {});
-  const deadline = Date.now() + timeoutMs;
-
-  while (pending.size) {
-    if (Date.now() >= deadline) throw new Error("Workflow execution timed out");
-    const cancelled = await db.query<{ status: string }>("SELECT status FROM execution_runs WHERE id=$1", [runId]);
-    if (cancelled.rows[0]?.status === "cancelled") throw new Error("Workflow execution cancelled");
-    const ready = [...pending].filter((id) =>
-      (dependencies.get(id) ?? []).every((dependency) => completed.has(dependency)),
-    );
-    if (!ready.length) throw new Error("Workflow dependency cycle detected");
-
-    await Promise.all(ready.map(async (nodeId) => {
-      const node = nodeById.get(nodeId)!;
-      const enabled = (dependencies.get(nodeId) ?? []).every((sourceId) => {
-        const edges = graph.edges.filter((edge) => edge.target === nodeId && edge.source === sourceId);
-        return edges.some((edge) => branchEnabled(edge, outputs.get(sourceId)));
-      });
-      if (!enabled) {
-        await saveNodeRun(runId, node, "skipped", input, null, null, 0, 1);
-        completed.add(nodeId);
-        pending.delete(nodeId);
-        return;
-      }
-      await saveNodeRun(runId, node, "running", mergeNodeInput(nodeId, graph.edges, outputs, input), null, null, 0, 1);
-      const nodeInput = mergeNodeInput(nodeId, graph.edges, outputs, input);
-      try {
-        const output = await executeWorkflowNode(node, nodeInput, userId, Math.max(100, deadline - Date.now()));
-        outputs.set(nodeId, output);
-        await saveNodeRun(runId, node, "completed", nodeInput, output, null, 1, 1);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : "Node execution failed";
-        await saveNodeRun(runId, node, "failed", nodeInput, null, message, 1, 1);
-        throw error;
-      }
-      completed.add(nodeId);
-      pending.delete(nodeId);
-    }));
-  }
-
-  const outputsNode = [...nodeById.values()].reverse().find((node) => node.data.kind === "output");
-  const lastOutput = outputsNode ? outputs.get(outputsNode.id) : Object.fromEntries(outputs);
-  await db.query("UPDATE execution_runs SET output=$2 WHERE id=$1", [runId, JSON.stringify(lastOutput ?? {})]);
-  return lastOutput ?? {};
+  const workflow = await response.json() as { graph: WorkflowGraph };
+  const output = await runGraph(workflow.graph, input, timeoutMs, {
+    beforeLayer: async () => {
+      const current = await db.query<{ status: string }>("SELECT status FROM execution_runs WHERE id=$1", [runId]);
+      if (current.rows[0]?.status === "cancelled") throw new Error("Workflow execution cancelled");
+    },
+    saveNode: (node, status, nodeInput, nodeOutput, error, attempt) => saveNodeRun(runId, node, status, nodeInput, nodeOutput, error, attempt, 1),
+    runNode: (node, nodeInput, remainingMs) => executeWorkflowNode(runId, node, nodeInput, tenant, remainingMs),
+  });
+  await db.query("UPDATE execution_runs SET output=$2 WHERE id=$1", [runId, JSON.stringify(output)]);
+  return output;
 }
 
-function branchEnabled(edge: WorkflowGraph["edges"][number], sourceOutput: unknown) {
-  const branch = (edge.sourceHandle ?? edge.label)?.toLowerCase();
-  if (!branch) return true;
-  const condition = typeof sourceOutput === "object" && sourceOutput !== null
-    ? Boolean((sourceOutput as { condition?: unknown }).condition)
-    : Boolean(sourceOutput);
-  if (["true", "yes", "1", "true_branch"].includes(branch)) return condition;
-  if (["false", "no", "0", "false_branch"].includes(branch)) return !condition;
-  return true;
-}
-
-function mergeNodeInput(nodeId: string, edges: WorkflowGraph["edges"], outputs: Map<string, unknown>, runInput: unknown) {
-  const parents = edges.filter((edge) => edge.target === nodeId).map((edge) => outputs.get(edge.source));
-  if (!parents.length) return runInput ?? {};
-  if (parents.length === 1) return parents[0] ?? {};
-  return { inputs: parents };
-}
-
-async function executeWorkflowNode(node: WorkflowNode, input: unknown, userId: string, timeoutMs: number): Promise<unknown> {
+async function executeWorkflowNode(runId: string, node: WorkflowNode, input: unknown, tenant: RunTenant, timeoutMs: number): Promise<unknown> {
   const kind = node.data.kind;
-  if (kind === "input") return input ?? {};
-  if (kind === "output") return input ?? {};
-  if (kind === "transform") {
-    const expression = String(node.data.config?.expression ?? "");
-    if (expression) return { result: expression.replace(/\{\{input\}\}/g, JSON.stringify(input)) };
-    return input ?? {};
-  }
-  if (kind === "condition") {
-    const field = String(node.data.config?.field ?? "");
-    const equals = String(node.data.config?.equals ?? "");
-    const value = typeof input === "object" && input !== null ? (input as Record<string, unknown>)[field] : input;
-    return { condition: equals === "" ? Boolean(value) : String(value) === equals };
-  }
+  const local = executeLocalNode(node, input);
+  if (local) return local.output;
   if (kind === "tool") {
     const id = node.data.toolId;
     if (!id) throw new Error("Tool node has no toolId");
-    const response = await authenticatedFetch(
-      `${env.TOOLS_SERVICE_URL.replace(/\/$/, "")}/tools/${id}/execute`,
-      userId,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(input ?? {}),
-      },
-    );
+    await chargeToolCall(tenant, runId, node.id);
+    const response = await fetch(`${env.TOOLS_SERVICE_URL.replace(/\/$/, "")}/internal/tools/${id}/execute`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...internalHeaders(env.INTERNAL_API_TOKEN) },
+      body: JSON.stringify({ ...tenant, input: input ?? {} }),
+      signal: AbortSignal.timeout(30_000),
+    });
     if (!response.ok) throw new Error(`Tool returned ${response.status}`);
     const executed = await response.json() as { result: unknown };
     return executed.result;
@@ -345,34 +506,47 @@ async function executeWorkflowNode(node: WorkflowNode, input: unknown, userId: s
   if (kind === "agent" || kind === "llm") {
     const agentId = String(node.data.config?.agentId ?? "");
     if (kind === "agent" && !agentId) throw new Error("Agent node has no agentId");
-    const response = await authenticatedFetch(`${env.EXECUTION_SERVICE_URL.replace(/\/$/, "")}/runs`, userId, {
+    const response = await authenticatedFetch(`${env.EXECUTION_SERVICE_URL.replace(/\/$/, "")}/runs`, tenant, {
       method: "POST",
       body: JSON.stringify({ sourceType: "agent", sourceId: agentId || "00000000-0000-0000-0000-000000000000", input: typeof input === "string" ? input : JSON.stringify(input), timeoutMs: Math.min(timeoutMs, 300000), maxAttempts: 1 }),
-      headers: { "content-type": "application/json" },
+      // A retried workflow gets the same child run back, so the node is not paid for twice.
+      headers: { "content-type": "application/json", "idempotency-key": `node:${runId}:${node.id}` },
     });
     if (!response.ok) throw new Error(`Agent execution returned ${response.status}`);
-    const run = await response.json() as { id: string };
-    return pollRun(run.id, userId, timeoutMs);
+    const run = await response.json() as { id: string; status: string };
+    if (run.status === "failed" || run.status === "cancelled") await requeue(run.id);
+    return pollRun(run.id, tenant, timeoutMs);
   }
   throw new Error(`Unsupported workflow node kind: ${kind}`);
 }
 
-async function authenticatedFetch(url: string, userId: string, init?: RequestInit) {
+/** Runs an earlier attempt's unsuccessful child again, under the same id and therefore the same charge. */
+async function requeue(runId: string) {
+  const reset = await db.query(
+    `UPDATE execution_runs SET status = 'queued', attempt = 0, error_code = NULL, error_message = NULL,
+     started_at = NULL, completed_at = NULL, updated_at = now() WHERE id = $1 AND status IN ('failed', 'cancelled')`,
+    [runId],
+  );
+  if (reset.rowCount) await redis.rpush(executionQueue.name, runId);
+}
+
+/** Calls a service as the run's user, inside the run's workspace. The service re-checks both. */
+async function authenticatedFetch(url: string, tenant: RunTenant, init?: RequestInit) {
   return fetch(url, {
     ...init,
-    headers: { ...(init?.headers ?? {}), "x-user-id": userId },
+    headers: { ...(init?.headers ?? {}), ...tenantHeaders(tenant) },
     signal: AbortSignal.timeout(Math.max(100, 30000)),
   });
 }
 
-async function pollRun(runId: string, userId: string, timeoutMs: number) {
+async function pollRun(runId: string, tenant: RunTenant, timeoutMs: number) {
   const deadline = Date.now() + Math.min(timeoutMs, 300000);
   while (Date.now() < deadline) {
-    const response = await authenticatedFetch(`${env.EXECUTION_SERVICE_URL.replace(/\/$/, "")}/runs/${runId}`, userId);
+    const response = await authenticatedFetch(`${env.EXECUTION_SERVICE_URL.replace(/\/$/, "")}/runs/${runId}`, tenant);
     if (!response.ok) throw new Error(`Nested run returned ${response.status}`);
-    const run = await response.json() as { status: string; output?: unknown; error_message?: string };
+    const run = await response.json() as { status: string; output?: unknown; error?: { message?: string } };
     if (run.status === "completed") return run.output ?? {};
-    if (run.status === "failed" || run.status === "cancelled") throw new Error(run.error_message ?? `Nested run ${run.status}`);
+    if (run.status === "failed" || run.status === "cancelled") throw new Error(run.error?.message ?? `Nested run ${run.status}`);
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
   throw new Error("Agent execution timed out");
@@ -382,7 +556,7 @@ async function saveNodeRun(runId: string, node: WorkflowNode, status: string, in
   await db.query(
     `INSERT INTO workflow_node_runs (run_id,node_id,node_kind,status,input,output,error_message,attempt,max_attempts,started_at,completed_at,updated_at)
      VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8,$9,
-       CASE WHEN $4 IS NOT NULL THEN now() ELSE NULL END,
+       CASE WHEN $4::text IS NOT NULL THEN now() ELSE NULL END,
        CASE WHEN $4 IN ('completed','failed','cancelled','skipped') THEN now() ELSE NULL END,now())
      ON CONFLICT (run_id,node_id) DO UPDATE SET status=$4,node_kind=$3,input=$5,output=$6::jsonb,error_message=$7,
        attempt=$8,completed_at=CASE WHEN $4 IN ('completed','failed','cancelled','skipped') THEN COALESCE(workflow_node_runs.completed_at,now()) ELSE workflow_node_runs.completed_at END,updated_at=now()`,
@@ -392,12 +566,12 @@ async function saveNodeRun(runId: string, node: WorkflowNode, status: string, in
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.once(signal, () => {
-    stopping = true;
-    void Promise.all([...consumers])
-      .then(() => Promise.all([redis.quit(), db.end(), knowledgeDb ? knowledgeDb.end() : Promise.resolve()]))
+    void consumers.stop(env.SHUTDOWN_TIMEOUT_MS)
+      .then(() => Promise.all([redis.quit(), db.end(), knowledgeDb ? knowledgeDb.end() : Promise.resolve(), authDb ? authDb.end() : Promise.resolve()]))
       .then(() => process.exit(0))
       .catch((error) => {
-        console.error(JSON.stringify({ level: "error", event: "shutdown_failed", error: error instanceof Error ? error.message : String(error) }));
+        reportError(error);
+        emit({ level: "error", event: "shutdown_failed", error: error instanceof Error ? error.message : String(error) });
         process.exit(1);
       });
   });

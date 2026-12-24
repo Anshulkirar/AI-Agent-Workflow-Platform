@@ -15,6 +15,8 @@ export const settingsSchema = z
     streaming: z.boolean().default(true),
     memory: z.boolean().default(false),
     responseFormat: z.enum(["text", "markdown", "json"]).default("text"),
+    /** Knowledge passages given to the model per run. Unset uses the worker's default. */
+    retrievalTopK: z.number().int().min(1).max(20).optional(),
   })
   .default({
     model: "gpt-4o-mini",
@@ -143,7 +145,19 @@ export const agentInputSchema = agentInputShape
         message: "Knowledge references must be unique.",
       });
   });
-export const agentPatchSchema = agentInputShape.partial().superRefine((agent, ctx) => {
+/**
+ * Without the create defaults: `.partial()` alone would still apply them, so renaming an agent
+ * would also reset its instructions, tools and model.
+ */
+const agentPatchShape = z.object(
+  Object.fromEntries(
+    Object.entries(agentInputShape.shape).map(([key, field]) => [
+      key,
+      (field instanceof z.ZodDefault ? field.removeDefault() : field).optional(),
+    ]),
+  ) as unknown as ReturnType<typeof agentInputShape.partial>["shape"],
+);
+export const agentPatchSchema = agentPatchShape.superRefine((agent, ctx) => {
   if (
     agent.tools &&
     agent.tools.some((tool, index) => agent.tools?.indexOf(tool) !== index)

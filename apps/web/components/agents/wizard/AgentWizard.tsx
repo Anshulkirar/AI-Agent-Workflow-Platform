@@ -6,7 +6,7 @@ import { ArrowLeft, ArrowRight, Check, LoaderCircle } from "lucide-react";
 import { buttonVariants } from "@/components/ui/button";
 import { Breadcrumbs } from "@/components/ui/Breadcrumbs";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
-import { agentStore, useAgents } from "@/lib/agents/store";
+import { agentStore, reportError, useAgents } from "@/lib/agents/store";
 import type { AgentInput } from "@/lib/agents/types";
 import { cn } from "@/lib/cn";
 import { useWorkspaceSettings } from "@/lib/settings/store";
@@ -99,18 +99,22 @@ export function AgentWizard(props: AgentWizardProps) {
     }
     setSaving(true);
     const clean: AgentInput = { ...draft, name: draft.name.trim(), description: draft.description.trim() };
-    // Simulated latency so the save feels real.
-    window.setTimeout(() => {
+    const save = async () => {
       if (agentId) {
-        agentStore.update(agentId, clean);
+        await agentStore.update(agentId, clean);
         toast({ title: "Changes saved", description: `“${clean.name}” was updated.` });
         router.push("/agents");
       } else {
-        const agent = agentStore.create(clean);
+        const agent = await agentStore.create(clean);
         toast({ title: "Agent created", description: "Design its workflow in the visual builder." });
         router.push(`/agents/${agent.id}/builder`);
       }
-    }, 700);
+    };
+    // On failure the form keeps everything entered, ready to try again.
+    void save().catch((error) => {
+      setSaving(false);
+      reportError(agentId ? "Could not save changes" : "Could not create the agent", error);
+    });
   };
 
   const leave = () => (dirty ? setConfirmLeave(true) : router.push("/agents"));

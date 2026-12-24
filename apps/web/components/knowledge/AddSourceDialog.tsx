@@ -5,7 +5,6 @@ import { CircleAlert, CloudUpload, FileText, Globe, Type, X } from "lucide-react
 import { buttonVariants } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/Dialog";
 import { Field, Select, inputClass, textareaClass } from "@/components/ui/Field";
-import { Switch } from "@/components/ui/Switch";
 import { knowledgeSources } from "@/lib/agents/catalog";
 import { cn } from "@/lib/cn";
 import {
@@ -17,20 +16,12 @@ import {
   formatBytes,
   validateFile,
 } from "@/lib/knowledge/files";
-import { ingest } from "@/lib/knowledge/ingest";
 import { knowledgeStore } from "@/lib/knowledge/store";
-import type { KnowledgeDoc, SyncSchedule } from "@/lib/knowledge/types";
+import type { KnowledgeDoc } from "@/lib/knowledge/types";
 import { toast } from "@/lib/toast";
 
 type Tab = "upload" | "url" | "text";
 type Pending = { id: string; file: File; error: string | null };
-
-const PREVIEW_CHARS = 4000;
-
-function mockPreview(name: string, collection: string) {
-  const title = name.replace(/\.[^.]+$/, "").replace(/[-_]+/g, " ");
-  return `${title}\n\nThis document was added to the "${collection}" collection. Its text is extracted, split into ~400-token chunks, embedded and indexed so agents can cite it.\n\n(Demo mode: binary files are never uploaded, so this preview is generated.)`;
-}
 
 export function AddSourceDialog({
   open,
@@ -49,15 +40,12 @@ export function AddSourceDialog({
   const [dragging, setDragging] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState(false);
+  const [progress, setProgress] = useState<Record<string, number>>({});
+  const [failure, setFailure] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   // Website
   const [url, setUrl] = useState("");
-  const [depth, setDepth] = useState(2);
-  const [maxPages, setMaxPages] = useState(50);
-  const [includeSubpaths, setIncludeSubpaths] = useState(true);
-  const [schedule, setSchedule] = useState<SyncSchedule>("weekly");
-
   // Text
   const [title, setTitle] = useState("");
   const [content, setContent] = useState("");
@@ -72,9 +60,13 @@ export function AddSourceDialog({
     setContent("");
     setSubmitted(false);
     setSubmitting(false);
+    setProgress({});
+    setFailure(null);
   };
 
   const close = () => {
+    // Closing mid-upload would hide whether the files arrived.
+    if (submitting) return;
     onOpenChange(false);
     window.setTimeout(reset, 200);
   };
@@ -112,7 +104,6 @@ export function AddSourceDialog({
       return "Enter a valid URL, like https://docs.example.com.";
     }
     if (docs.some((doc) => doc.url === value)) return "This URL is already a source.";
-    if (!Number.isInteger(maxPages) || maxPages < 1 || maxPages > 500) return "Max pages must be between 1 and 500.";
     return null;
   })();
   const titleError = title.trim().length < 3 ? "Give the text a title (3+ characters)." : takenNames.has(title.trim().toLowerCase()) ? "A source with this title already exists." : null;
@@ -120,49 +111,44 @@ export function AddSourceDialog({
 
   const submit = async () => {
     setSubmitted(true);
-    if (tab === "upload") {
-      if (!validFiles.length) return;
-      setSubmitting(true);
-      for (const { file } of validFiles) {
-        const kind = detectFileKind(file.name)!;
-        const preview = fileKinds[kind].textReadable
-          ? (await file.slice(0, PREVIEW_CHARS * 2).text()).slice(0, PREVIEW_CHARS)
-          : mockPreview(file.name, collection.name);
-        const doc = knowledgeStore.add({ name: file.name, type: "file", fileKind: kind, collectionId, tags: [], sizeBytes: file.size, preview });
-        ingest(doc.id);
+    setFailure(null);
+    if (tab === "upload" ? !validFiles.length : tab === "url" ? urlError : titleError || contentError) return;
+    setSubmitting(true);
+    let done = false;
+    try {
+      if (tab === "upload") {
+        const failures = new Map<string, string>();
+        let sent = 0;
+        // One at a time, so each file has its own progress and its own error.
+        for (const item of validFiles) {
+          try {
+            await knowledgeStore.upload(item.file, { collectionId }, (percent) => setProgress((current) => ({ ...current, [item.id]: percent })));
+            sent++;
+            setPending((current) => current.filter((entry) => entry.id !== item.id));
+          } catch (error) {
+            failures.set(item.id, error instanceof Error ? error.message : "Upload failed.");
+          }
+        }
+        setPending((current) => current.map((entry) => ({ ...entry, error: failures.get(entry.id) ?? entry.error })));
+        if (sent) toast({ title: `${sent} file${sent === 1 ? "" : "s"} uploaded`, description: `Processing into “${collection.name}”.` });
+        done = failures.size === 0;
+      } else {
+        const source =
+          tab === "url"
+            ? { type: "url", name: new URL(url.trim()).hostname.replace(/^www\./, ""), url: url.trim() }
+            : { type: "text", name: title.trim(), text: content.trim() };
+        await knowledgeStore.create({ ...source, collectionId, tags: [] });
+        toast({ title: "Source added", description: `Processing into “${collection.name}”.` });
+        done = true;
       }
-      toast({ title: `${validFiles.length} file${validFiles.length === 1 ? "" : "s"} uploading`, description: `Processing into “${collection.name}”.` });
-    } else if (tab === "url") {
-      if (urlError) return;
-      const value = url.trim();
-      const host = new URL(value).hostname;
-      const doc = knowledgeStore.add({
-        name: host.replace(/^www\./, ""),
-        type: "url",
-        url: value,
-        crawl: { depth, maxPages, includeSubpaths },
-        syncSchedule: schedule,
-        collectionId,
-        tags: [],
-        sizeBytes: 0,
-        preview: `Pages crawled from ${value} appear here once indexing finishes.`,
-      });
-      ingest(doc.id);
-      toast({ title: "Crawling website", description: `Up to ${maxPages} pages from ${host}.` });
-    } else {
-      if (titleError || contentError) return;
-      const doc = knowledgeStore.add({
-        name: title.trim(),
-        type: "text",
-        collectionId,
-        tags: [],
-        sizeBytes: new Blob([content]).size,
-        preview: content.trim(),
-      });
-      ingest(doc.id);
-      toast({ title: "Text added", description: `Indexing “${title.trim()}”.` });
+    } catch (error) {
+      setFailure(error instanceof Error ? error.message : "Couldn't add the source.");
     }
-    close();
+    setSubmitting(false);
+    if (done) {
+      onOpenChange(false);
+      window.setTimeout(reset, 200);
+    }
   };
 
   const tabs: { value: Tab; label: string; icon: typeof FileText }[] = [
@@ -182,7 +168,7 @@ export function AddSourceDialog({
       description="Files, websites and text are chunked and indexed so agents can search them."
       footer={
         <>
-          <button type="button" onClick={close} className={buttonVariants({ variant: "ghost" })}>
+          <button type="button" onClick={close} disabled={submitting} className={buttonVariants({ variant: "ghost" })}>
             Cancel
           </button>
           <button
@@ -197,6 +183,11 @@ export function AddSourceDialog({
       }
     >
       <div className="space-y-5">
+        {failure && (
+          <p role="alert" className="rounded-xl border border-danger/30 bg-danger-soft px-3 py-2.5 text-sm text-danger">
+            {failure}
+          </p>
+        )}
         <div role="tablist" aria-label="Source type" className="grid grid-cols-3 gap-1 rounded-xl border border-border bg-muted p-1">
           {tabs.map(({ value, label, icon: Icon }) => (
             <button
@@ -284,10 +275,16 @@ export function AddSourceDialog({
                       <span className={cn("block text-[11px]", item.error ? "font-medium text-danger" : "text-muted-foreground")}>
                         {item.error ?? `${formatBytes(item.file.size)} · ${fileKinds[detectFileKind(item.file.name)!].label}`}
                       </span>
+                      {progress[item.id] !== undefined && !item.error && (
+                        <span role="progressbar" aria-valuenow={progress[item.id]} aria-valuemin={0} aria-valuemax={100} aria-label={`Uploading ${item.file.name}`} className="mt-1 block h-1.5 overflow-hidden rounded-full bg-muted">
+                          <span className="block h-full rounded-full bg-primary transition-[width]" style={{ width: `${progress[item.id]}%` }} />
+                        </span>
+                      )}
                     </span>
                     <button
                       type="button"
                       aria-label={`Remove ${item.file.name}`}
+                      disabled={submitting}
                       onClick={() => setPending((current) => current.filter((entry) => entry.id !== item.id))}
                       className="rounded-md p-1 text-subtle-foreground hover:bg-muted hover:text-foreground"
                     >
@@ -299,7 +296,7 @@ export function AddSourceDialog({
             )}
             <p className="flex items-start gap-1.5 text-[11px] text-subtle-foreground">
               <CircleAlert size={12} className="mt-px shrink-0" />
-              Demo: files stay in your browser. Text formats are previewed from their real content; names containing “corrupt” or “timeout” simulate failures.
+              Scanned PDFs without selectable text can&apos;t be read yet.
             </p>
           </div>
         )}
@@ -317,40 +314,7 @@ export function AddSourceDialog({
                 className={inputClass}
               />
             </Field>
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-              <Field label="Crawl depth" htmlFor="source-depth">
-                <Select id="source-depth" value={depth} onChange={(event) => setDepth(Number(event.target.value))}>
-                  <option value={1}>This page only</option>
-                  <option value={2}>2 levels</option>
-                  <option value={3}>3 levels</option>
-                </Select>
-              </Field>
-              <Field label="Max pages" htmlFor="source-max-pages">
-                <input
-                  id="source-max-pages"
-                  type="number"
-                  min={1}
-                  max={500}
-                  value={maxPages}
-                  onChange={(event) => setMaxPages(Number(event.target.value))}
-                  className={inputClass}
-                />
-              </Field>
-              <Field label="Re-sync" htmlFor="source-schedule">
-                <Select id="source-schedule" value={schedule} onChange={(event) => setSchedule(event.target.value as SyncSchedule)}>
-                  <option value="manual">Manually</option>
-                  <option value="daily">Daily</option>
-                  <option value="weekly">Weekly</option>
-                </Select>
-              </Field>
-            </div>
-            <div className="flex items-center justify-between gap-4 rounded-xl border border-border px-4 py-3">
-              <div>
-                <p className="text-sm font-medium">Include sub-pages</p>
-                <p className="text-xs text-muted-foreground">Follow links under the same path.</p>
-              </div>
-              <Switch checked={includeSubpaths} onCheckedChange={setIncludeSubpaths} label="Include sub-pages" />
-            </div>
+            <p className="text-xs text-muted-foreground">Only this page is fetched.</p>
           </div>
         )}
 

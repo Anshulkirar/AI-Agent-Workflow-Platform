@@ -1,5 +1,7 @@
-import type { Pool, PoolClient } from "@agentflow/db";
-import type { WorkflowDefinition } from "@agentflow/types";
+import { limitOf, lockQuota, planLimitMessage, type PlanEntitlements } from "@agentflow/tenancy";
+import { AppError } from "../../errors.js";
+import type { Pool } from "@agentflow/db";
+import type { TenantContext, TenantScope, WorkflowDefinition } from "@agentflow/types";
 
 type WorkflowRow = {
   id: string;
@@ -45,18 +47,30 @@ export function toWorkflow(row: WorkflowRow) {
   };
 }
 
+/** Every query is limited to one organization and workspace. `user_id` only records who did it. */
 export class WorkflowsRepository {
   constructor(private db: Pool) {}
 
-  async create(userId: string, definition: WorkflowDefinition) {
+  async create(tenant: TenantContext, definition: WorkflowDefinition, plan: PlanEntitlements) {
     const client = await this.db.connect();
     try {
       await client.query("BEGIN");
+      const max = limitOf(plan, "workflows");
+      if (max !== Infinity) {
+        await lockQuota(client, `workflows:${tenant.workspaceId}`);
+        const { rows } = await client.query<{ count: number }>(
+          "SELECT count(*)::int AS count FROM workflows WHERE workspace_id=$1",
+          [tenant.workspaceId],
+        );
+        if (rows[0]!.count >= max) {
+          throw new AppError(402, "PLAN_LIMIT_REACHED", planLimitMessage(plan, `${max} workflows per workspace`));
+        }
+      }
       const workflow = (
         await client.query<WorkflowRow>(
-          `INSERT INTO workflows (user_id,name,description,icon,color,status,trigger,tags) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+          `INSERT INTO workflows (user_id,name,description,icon,color,status,trigger,tags,organization_id,workspace_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
           [
-            userId,
+            tenant.userId,
             definition.name,
             definition.description,
             definition.icon,
@@ -64,6 +78,8 @@ export class WorkflowsRepository {
             definition.status,
             JSON.stringify(definition.trigger),
             definition.tags,
+            tenant.organizationId,
+            tenant.workspaceId,
           ],
         )
       ).rows[0]!;
@@ -71,7 +87,7 @@ export class WorkflowsRepository {
         `INSERT INTO workflow_versions (workflow_id,user_id,version,graph,settings,changelog) VALUES ($1,$2,1,$3,$4,'Initial version')`,
         [
           workflow.id,
-          userId,
+          tenant.userId,
           JSON.stringify(definition.graph),
           JSON.stringify(definition.settings),
         ],
@@ -90,31 +106,24 @@ export class WorkflowsRepository {
     }
   }
 
-  async list(userId: string) {
+  async list(scope: TenantScope) {
     const result = await this.db.query<WorkflowRow>(
-      "SELECT * FROM workflows WHERE user_id=$1 ORDER BY updated_at DESC",
-      [userId],
+      "SELECT * FROM workflows WHERE organization_id=$1 AND workspace_id=$2 ORDER BY updated_at DESC",
+      [scope.organizationId, scope.workspaceId],
     );
     return Promise.all(
       result.rows.map((row) => this.withCurrentDefinition(row)),
     );
   }
-  async find(userId: string, id: string) {
+  async find(scope: TenantScope, id: string) {
     const result = await this.db.query<WorkflowRow>(
-      "SELECT * FROM workflows WHERE id=$1 AND user_id=$2",
-      [id, userId],
+      "SELECT * FROM workflows WHERE id=$1 AND organization_id=$2 AND workspace_id=$3",
+      [id, scope.organizationId, scope.workspaceId],
     );
     return result.rows[0] ? this.withCurrentDefinition(result.rows[0]) : null;
   }
-  async findOwner(id: string) {
-    const result = await this.db.query<{ user_id: string }>(
-      "SELECT user_id FROM workflows WHERE id=$1",
-      [id],
-    );
-    return result.rows[0]?.user_id ?? null;
-  }
   async update(
-    userId: string,
+    tenant: TenantContext,
     id: string,
     definition: Partial<WorkflowDefinition>,
   ) {
@@ -134,20 +143,29 @@ export class WorkflowsRepository {
       definition.graph === undefined &&
       definition.settings === undefined
     )
-      return this.find(userId, id);
+      return this.find(tenant, id);
     const client = await this.db.connect();
     try {
       await client.query("BEGIN");
-      const values: unknown[] = [id, userId];
+      // Proves the workflow is in this tenant (and locks it) before anything below writes by id alone.
+      const owned = await client.query(
+        "SELECT 1 FROM workflows WHERE id=$1 AND organization_id=$2 AND workspace_id=$3 FOR UPDATE",
+        [id, tenant.organizationId, tenant.workspaceId],
+      );
+      if (!owned.rows.length) {
+        await client.query("ROLLBACK");
+        return null;
+      }
+      const values: unknown[] = [id];
       const assignments = columns.map((column, index) => {
         const value = (definition as Record<string, unknown>)[column];
         values.push(column === "trigger" ? JSON.stringify(value) : value);
-        return `${column === "trigger" ? '"trigger"' : column}=$${index + 3}`;
+        return `${column === "trigger" ? '"trigger"' : column}=$${index + 2}`;
       });
       if (assignments.length) {
         assignments.push(`updated_at=now()`);
         await client.query(
-          `UPDATE workflows SET ${assignments.join(", ")} WHERE id=$1 AND user_id=$2`,
+          `UPDATE workflows SET ${assignments.join(", ")} WHERE id=$1`,
           values,
         );
       }
@@ -169,23 +187,20 @@ export class WorkflowsRepository {
           `INSERT INTO workflow_versions (workflow_id,user_id,version,graph,settings,changelog) VALUES ($1,$2,$3,$4,$5,'Updated workflow')`,
           [
             id,
-            userId,
+            tenant.userId,
             version,
             JSON.stringify(graph),
             JSON.stringify(settings),
           ],
         );
         await client.query(
-          "UPDATE workflows SET current_version=$1, updated_at=now() WHERE id=$2 AND user_id=$3",
-          [version, id, userId],
+          "UPDATE workflows SET current_version=$1, updated_at=now() WHERE id=$2",
+          [version, id],
         );
       } else
-        await client.query(
-          "UPDATE workflows SET updated_at=now() WHERE id=$1 AND user_id=$2",
-          [id, userId],
-        );
+        await client.query("UPDATE workflows SET updated_at=now() WHERE id=$1", [id]);
       await client.query("COMMIT");
-      return this.find(userId, id);
+      return this.find(tenant, id);
     } catch (error) {
       await client.query("ROLLBACK");
       throw error;
@@ -193,19 +208,19 @@ export class WorkflowsRepository {
       client.release();
     }
   }
-  async remove(userId: string, id: string) {
+  async remove(scope: TenantScope, id: string) {
     return (
       (
         await this.db.query(
-          "DELETE FROM workflows WHERE id=$1 AND user_id=$2 RETURNING id",
-          [id, userId],
+          "DELETE FROM workflows WHERE id=$1 AND organization_id=$2 AND workspace_id=$3 RETURNING id",
+          [id, scope.organizationId, scope.workspaceId],
         )
       ).rowCount === 1
     );
   }
 
   async createVersion(
-    userId: string,
+    tenant: TenantContext,
     id: string,
     graph: unknown,
     settings: unknown,
@@ -220,17 +235,20 @@ export class WorkflowsRepository {
           graph: unknown;
           settings: unknown;
         }>(
-          `SELECT version,graph,settings FROM workflow_versions WHERE workflow_id=$1 ORDER BY version DESC LIMIT 1`,
-          [id],
+          `SELECT v.version,v.graph,v.settings FROM workflow_versions v JOIN workflows w ON w.id=v.workflow_id WHERE w.id=$1 AND w.organization_id=$2 AND w.workspace_id=$3 ORDER BY v.version DESC LIMIT 1`,
+          [id, tenant.organizationId, tenant.workspaceId],
         )
       ).rows[0];
-      if (!current) return null;
+      if (!current) {
+        await client.query("ROLLBACK");
+        return null;
+      }
       const version = current.version + 1;
       await client.query(
         `INSERT INTO workflow_versions (workflow_id,user_id,version,graph,settings,changelog) VALUES ($1,$2,$3,$4,$5,$6)`,
         [
           id,
-          userId,
+          tenant.userId,
           version,
           JSON.stringify(graph),
           JSON.stringify(settings ?? current.settings),
@@ -238,8 +256,8 @@ export class WorkflowsRepository {
         ],
       );
       await client.query(
-        `UPDATE workflows SET current_version=$1, updated_at=now() WHERE id=$2 AND user_id=$3`,
-        [version, id, userId],
+        `UPDATE workflows SET current_version=$1, updated_at=now() WHERE id=$2`,
+        [version, id],
       );
       await client.query("COMMIT");
       return version;
@@ -250,24 +268,24 @@ export class WorkflowsRepository {
       client.release();
     }
   }
-  async versions(userId: string, id: string) {
+  async versions(scope: TenantScope, id: string) {
     const result = await this.db.query(
-      `SELECT v.id,v.workflow_id,v.version,v.graph,v.settings,v.changelog,v.created_at,w.current_version FROM workflow_versions v JOIN workflows w ON w.id=v.workflow_id WHERE w.id=$1 AND w.user_id=$2 ORDER BY v.version DESC`,
-      [id, userId],
+      `SELECT v.id,v.workflow_id,v.version,v.graph,v.settings,v.changelog,v.created_at,w.current_version FROM workflow_versions v JOIN workflows w ON w.id=v.workflow_id WHERE w.id=$1 AND w.organization_id=$2 AND w.workspace_id=$3 ORDER BY v.version DESC`,
+      [id, scope.organizationId, scope.workspaceId],
     );
     return result.rows;
   }
-  async version(userId: string, id: string, version: number) {
+  async version(scope: TenantScope, id: string, version: number) {
     const result = await this.db.query(
-      `SELECT v.id,v.workflow_id,v.version,v.graph,v.settings,v.changelog,v.created_at,w.current_version FROM workflow_versions v JOIN workflows w ON w.id=v.workflow_id WHERE w.id=$1 AND w.user_id=$2 AND v.version=$3`,
-      [id, userId, version],
+      `SELECT v.id,v.workflow_id,v.version,v.graph,v.settings,v.changelog,v.created_at,w.current_version FROM workflow_versions v JOIN workflows w ON w.id=v.workflow_id WHERE w.id=$1 AND w.organization_id=$2 AND w.workspace_id=$3 AND v.version=$4`,
+      [id, scope.organizationId, scope.workspaceId, version],
     );
     return result.rows[0] ?? null;
   }
-  async activateVersion(userId: string, id: string, version: number) {
+  async activateVersion(scope: TenantScope, id: string, version: number) {
     const result = await this.db.query(
-      `UPDATE workflows w SET current_version=$3,updated_at=now() FROM workflow_versions v WHERE w.id=$1 AND w.user_id=$2 AND v.workflow_id=w.id AND v.version=$3 RETURNING w.id`,
-      [id, userId, version],
+      `UPDATE workflows w SET current_version=$4,updated_at=now() FROM workflow_versions v WHERE w.id=$1 AND w.organization_id=$2 AND w.workspace_id=$3 AND v.workflow_id=w.id AND v.version=$4 RETURNING w.id`,
+      [id, scope.organizationId, scope.workspaceId, version],
     );
     return result.rowCount === 1;
   }

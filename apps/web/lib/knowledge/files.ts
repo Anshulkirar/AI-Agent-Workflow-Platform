@@ -5,8 +5,8 @@ export const MAX_FILES_PER_UPLOAD = 10;
 
 export const fileKinds: Record<FileKind, { label: string; extensions: string[]; tone: string; textReadable: boolean }> = {
   pdf: { label: "PDF", extensions: ["pdf"], tone: "bg-rose-500/10 text-rose-600 dark:text-rose-400", textReadable: false },
-  docx: { label: "Word", extensions: ["docx", "doc"], tone: "bg-blue-500/10 text-blue-600 dark:text-blue-400", textReadable: false },
-  xlsx: { label: "Excel", extensions: ["xlsx", "xls"], tone: "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400", textReadable: false },
+  docx: { label: "Word", extensions: ["docx"], tone: "bg-blue-500/10 text-blue-600 dark:text-blue-400", textReadable: false },
+  xlsx: { label: "Excel", extensions: ["xlsx"], tone: "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400", textReadable: false },
   csv: { label: "CSV", extensions: ["csv"], tone: "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400", textReadable: true },
   txt: { label: "Text", extensions: ["txt"], tone: "bg-slate-500/10 text-slate-600 dark:text-slate-300", textReadable: true },
   md: { label: "Markdown", extensions: ["md", "markdown"], tone: "bg-slate-500/10 text-slate-600 dark:text-slate-300", textReadable: true },
@@ -60,6 +60,7 @@ export const stageLabels: Record<ProcessingStage, string> = {
   indexing: "Indexing",
 };
 
-export function estimateTokens(text: string) {
-  return Math.max(1, Math.round(text.length / 4));
+export function describeStage(doc: { status: string; stage?: ProcessingStage }) {
+  if (doc.status === "queued") return "Queued";
+  return doc.stage ? stageLabels[doc.stage] : "Processing";
 }

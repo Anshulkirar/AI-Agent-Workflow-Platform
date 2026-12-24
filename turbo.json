@@ -1,6 +1,6 @@
 {
   "$schema": "https://turborepo.com/schema.json",
-  "concurrency": "12",
+  "concurrency": "13",
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
@@ -11,9 +11,9 @@
     },
     "test": {
       "dependsOn": ["^build"],
-      "cache": false
+      "cache": false,
+      "passThroughEnv": ["*_TEST_DATABASE_URL", "REDIS_URL"]
     },
-    "lint": {},
     "dev": {
       "dependsOn": ["^build"],
       "cache": false,

@@ -5,7 +5,6 @@ import { useReactFlow } from "@xyflow/react";
 import { modelName } from "@/lib/agents/catalog";
 import type { ModelSettings, NodeRunStatus } from "@/lib/agents/types";
 import { mockFinalOutput, mockNodeOutput, planExecution } from "@/lib/agents/workflow";
-import { newRunId, runStore } from "@/lib/runs/store";
 import type { Run, RunSource, RunStep } from "@/lib/runs/types";
 import type { AppEdge, AppNode } from "./types";
 
@@ -39,7 +38,7 @@ const sleep = (ms: number) => new Promise((resolve) => window.setTimeout(resolve
 /**
  * Simulates executing the workflow on the canvas: nodes light up level by
  * level (parallel branches together), edges animate, and mock logs/output
- * stream in. Each test is saved as a run record. Nothing is sent to a model.
+ * stream in. It is a preview: nothing is sent to a model and it does not appear under Runs.
  */
 export function useTestRun({
   source,
@@ -76,14 +75,14 @@ export function useTestRun({
     setEdges((edges) => edges.map((edge) => ({ ...edge, animated: false, className: undefined })));
   }, [setNodes, setEdges]);
 
-  /** Persists the finished test as a run so it appears under Runs. */
+  /** Reports the finished preview. It is not a server run, so there is no run to open. */
   const record = useCallback(
     (context: RunContext, status: Run["status"], output: string | null, error?: string) => {
       const durationMs = Math.round(performance.now() - context.started);
       const tokens = context.steps.reduce((sum, step) => sum + step.tokens, 0);
       const promptTokens = Math.round(tokens * 0.68);
       const run: Run = {
-        id: newRunId(),
+        id: "preview",
         source,
         status,
         trigger: "test",
@@ -105,9 +104,8 @@ export function useTestRun({
           stepId: entry.nodeId ? context.stepIds.get(entry.nodeId) : undefined,
         })),
       };
-      runStore.add(run);
       onComplete?.(run);
-      return run.id;
+      return null;
     },
     [onComplete, settings.model, source],
   );

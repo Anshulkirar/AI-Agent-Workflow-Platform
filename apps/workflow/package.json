@@ -16,6 +16,8 @@
   },
   "dependencies": {
     "@agentflow/db": "*",
+    "@agentflow/observability": "*",
+    "@agentflow/tenancy": "*",
     "@agentflow/types": "*",
     "fastify": "^5.12.7",
     "node-pg-migrate": "^9.0.0",

@@ -6,9 +6,12 @@ const envSchema = z.object({
     .default("development"),
   HOST: z.string().min(1).default("127.0.0.1"),
   PORT: z.coerce.number().int().min(1).max(65535).default(4005),
+  INTERNAL_API_TOKEN: z.string().min(32, "INTERNAL_API_TOKEN must contain at least 32 characters"),
   LOG_LEVEL: z
     .enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"])
     .default("info"),
+  // Membership in the requested organization/workspace is checked there on every request.
+  AUTH_SERVICE_URL: z.url().default("http://127.0.0.1:4001"),
   TOOLS_DATABASE_URL: z.url({ protocol: /^postgres(ql)?$/ }),
   TOOL_CREDENTIALS_KEY: z
     .string()

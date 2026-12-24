@@ -1,6 +1,6 @@
 import type { WorkflowNodeKind } from "@/lib/agents/types";
 
-export type RunStatus = "running" | "success" | "failed" | "cancelled";
+export type RunStatus = "queued" | "running" | "success" | "failed" | "cancelled";
 export type StepStatus = "pending" | "running" | "success" | "failed" | "skipped";
 export type RunTrigger = "manual" | "api" | "schedule" | "webhook" | "test" | "rerun";
 export type RunLogLevel = "debug" | "info" | "success" | "warn" | "error";
@@ -34,8 +34,24 @@ export type RunLog = {
   stepId?: string;
 };
 
+/** A knowledge passage given to the model, numbered as the answer refers to it. */
+export type Citation = {
+  marker: number;
+  cited: boolean;
+  sourceId: string;
+  sourceName: string;
+  sourceType: string;
+  url?: string;
+  chunkIndex: number;
+  score: number;
+  snippet: string;
+};
+
 export type Run = {
+  citations?: Citation[];
   id: string;
+  /** Who started it. */
+  userId?: string;
   source: RunSource;
   status: RunStatus;
   trigger: RunTrigger;
@@ -43,6 +59,8 @@ export type Run = {
   input: string;
   output: string | null;
   error?: string;
+  queuedAt?: string;
+  /** Falls back to the queued time until a worker picks the run up. */
   startedAt: string;
   completedAt: string | null;
   durationMs: number;

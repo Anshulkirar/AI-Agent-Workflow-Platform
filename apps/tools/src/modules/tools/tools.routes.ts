@@ -1,182 +1,229 @@
-import type { FastifyInstance } from "fastify";
+import { internalHeaders } from "@agentflow/tenancy";
+import type { ResolveMembership } from "@agentflow/tenancy";
+import { can, type OrgRole, type TenantScope } from "@agentflow/types";
+import type { FastifyInstance, FastifyReply } from "fastify";
 import { z } from "zod";
 import type { Config } from "../../config.js";
-import { forbidden, notFound, unauthenticated } from "../../errors.js";
+import { AppError, notFound } from "../../errors.js";
 import {
   associateAgentSchema,
   connectionTestSchema,
   toolInputSchema,
   toolPatchSchema,
 } from "./tools.schemas.js";
-import { toolDefinitions, ToolsRepository } from "./tools.repository.js";
+import { definitionByKey, toolDefinitions } from "./catalog.js";
+import { ToolsRepository } from "./tools.repository.js";
 import { executeTool } from "./tool-executor.js";
+import { describeForModel, redactSecrets } from "./agent-tools.js";
 
 const ids = z.object({ id: z.uuid() });
-const userIdSchema = z.uuid();
+const workflowStepSchema = z.object({
+  userId: z.uuid(),
+  organizationId: z.uuid(),
+  workspaceId: z.uuid(),
+  input: z.unknown(),
+  /** Set when a model chose this call; recorded in the service log. */
+  runId: z.uuid().optional(),
+  agentId: z.uuid().optional(),
+});
+const agentToolsSchema = z.object({
+  userId: z.uuid(),
+  organizationId: z.uuid(),
+  workspaceId: z.uuid(),
+  toolIds: z.array(z.uuid()).max(100),
+});
 const asConfig = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
     : {};
 
+// `request.tenant` is verified by registerTenancy (see app.ts). A tool in another organization or
+// workspace is indistinguishable from one that doesn't exist: both are 404.
 export function toolsRoutes(
   app: FastifyInstance,
   repository: ToolsRepository,
-  config: Config,
+  appConfig: Config,
+  resolveMembership: ResolveMembership,
 ) {
-  app.addHook("preHandler", async (request) => {
-    if (request.url === "/health" || request.url.startsWith("/internal/")) return;
-    const value = request.headers["x-user-id"];
-    const user = Array.isArray(value) ? value[0] : value;
-    const parsed = userIdSchema.safeParse(user);
-    if (!parsed.success) throw unauthenticated();
-    request.headers["x-user-id"] = parsed.data;
-  });
+  const findTool = async (tenant: TenantScope, id: string) => {
+    const tool = await repository.find(tenant, id);
+    if (!tool) throw notFound("Tool");
+    return tool;
+  };
 
-  app.get("/tools/definitions", async () => toolDefinitions);
-  app.get("/tools", async (request) =>
-    repository.list(String(request.headers["x-user-id"])),
+  /** `internal` calls feed models and run records, so the tool's secrets are stripped from what comes back. */
+  async function runTool(
+    scope: TenantScope,
+    id: string,
+    input: unknown,
+    reply: FastifyReply,
+    { internal = false, byModel = false } = {},
+  ) {
+    const tool = await findTool(scope, id);
+    if (!tool.enabled) {
+      return reply.code(409).send({ error: { code: "TOOL_DISABLED", message: "Tool is disabled." } });
+    }
+    const config = asConfig(tool.config);
+    let credentials: Record<string, unknown> | null = null;
+    try {
+      credentials = await repository.credentials(scope, id);
+      const result = await executeTool(
+        { definitionKey: tool.definitionKey, config },
+        credentials,
+        input,
+        { byModel, platformDatabaseUrl: appConfig.TOOLS_DATABASE_URL },
+      );
+      return { result: internal ? redactSecrets(result, credentials, config) : result };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Tool execution failed.";
+      return reply.code(502).send({
+        error: {
+          code: "TOOL_EXECUTION_FAILED",
+          message: internal ? redactSecrets(message, credentials, config) : message,
+        },
+      });
+    }
+  }
+
+  /** Configured HTTP headers often hold secrets: only those who configure tools get them back. */
+  const visibleTo = <T extends { config: unknown }>(role: OrgRole, tool: T): T => {
+    if (can(role, "tools:manage")) return tool;
+    const { headers: _headers, ...config } = asConfig(tool.config);
+    return { ...tool, config };
+  };
+
+  app.get("/tools/definitions", { config: { permission: "tools:read" } }, async () => toolDefinitions);
+  app.get("/tools", { config: { permission: "tools:read" } }, async (request) =>
+    (await repository.list(request.tenant)).map((tool) => visibleTo(request.tenant.role, tool)),
   );
-  app.post("/tools", async (request, reply) => {
+  app.post("/tools", { config: { permission: "tools:manage" } }, async (request, reply) => {
     const body = toolInputSchema.parse(request.body);
-    const tool = await repository.create(
-      String(request.headers["x-user-id"]),
-      body,
-    );
+    const tool = await repository.create(request.tenant, body);
     if (!tool) throw notFound("Tool definition");
     return reply.code(201).send(tool);
   });
-  app.get("/tools/:id", async (request) => {
+  app.get("/tools/:id", { config: { permission: "tools:read" } }, async (request) => {
     const { id } = ids.parse(request.params);
-    const tool = await repository.find(
-      String(request.headers["x-user-id"]),
-      id,
-    );
-    if (!tool) throw await inaccessible(repository, id);
-    return tool;
+    return visibleTo(request.tenant.role, await findTool(request.tenant, id));
   });
-  app.patch("/tools/:id", async (request) => {
+  app.patch("/tools/:id", { config: { permission: "tools:manage" } }, async (request) => {
     const { id } = ids.parse(request.params);
-    await assertOwned(repository, id, String(request.headers["x-user-id"]));
-    return repository.update(
-      String(request.headers["x-user-id"]),
+    const tool = await repository.update(
+      request.tenant,
       id,
       toolPatchSchema.parse(request.body),
     );
+    if (!tool) throw notFound("Tool");
+    return tool;
   });
-  app.delete("/tools/:id", async (request, reply) => {
+  app.delete("/tools/:id", { config: { permission: "tools:manage" } }, async (request, reply) => {
     const { id } = ids.parse(request.params);
-    await assertOwned(repository, id, String(request.headers["x-user-id"]));
-    await repository.remove(String(request.headers["x-user-id"]), id);
+    if (!(await repository.remove(request.tenant, id))) throw notFound("Tool");
     return reply.code(204).send();
   });
-  app.post("/tools/:id/test", async (request) => {
+  app.post("/tools/:id/test", { config: { permission: "tools:manage" } }, async (request) => {
     const { id } = ids.parse(request.params);
-    const user = String(request.headers["x-user-id"]);
-    await assertOwned(repository, id, user);
-    const requested = connectionTestSchema.parse(request.body);
+    const tool = await findTool(request.tenant, id);
+    const requested = connectionTestSchema.parse(request.body ?? {});
     if (requested.status === "needs_setup" || requested.status === "error") {
-      return repository.setConnectionStatus(user, id, requested.status, requested.error);
+      return repository.setConnectionStatus(request.tenant, id, requested.status, requested.error);
     }
-    const tool = await repository.find(user, id);
-    if (!tool) throw notFound("Tool");
+    const definition = definitionByKey.get(tool.definitionKey);
+    if (!definition?.executable) {
+      throw new AppError(409, "CONFLICT", "This tool is saved, but AgentFlow can't run or test it yet.");
+    }
+    const config = asConfig(tool.config);
+    let credentials: Record<string, unknown> | null = null;
     try {
+      credentials = await repository.credentials(request.tenant, id);
       await executeTool(
-        { definitionKey: tool.definitionKey, config: asConfig(tool.config) },
-        await repository.credentials(user, id),
+        { definitionKey: tool.definitionKey, config },
+        credentials,
         tool.definitionKey === "web_search"
           ? "AgentFlow connectivity test"
           : tool.definitionKey === "postgres"
             ? "SELECT 1"
             : undefined,
+        { platformDatabaseUrl: appConfig.TOOLS_DATABASE_URL },
       );
-      return repository.setConnectionStatus(user, id, "connected");
+      return repository.setConnectionStatus(request.tenant, id, "connected");
     } catch (error) {
       return repository.setConnectionStatus(
-        user,
+        request.tenant,
         id,
         "error",
-        error instanceof Error ? error.message : "Connection test failed",
+        redactSecrets(error instanceof Error ? error.message : "Connection test failed", credentials, config),
       );
     }
   });
-  app.post("/tools/:id/execute", async (request, reply) => {
+  app.post("/tools/:id/execute", { config: { permission: "tools:execute" } }, async (request, reply) => {
     const { id } = ids.parse(request.params);
-    const user = String(request.headers["x-user-id"]);
-    await assertOwned(repository, id, user);
-    const tool = await repository.find(user, id);
-    if (!tool) throw notFound("Tool");
-    if (!tool.enabled) {
-      return reply.code(409).send({ error: { code: "TOOL_DISABLED", message: "Tool is disabled." } });
-    }
-    try {
-      return {
-        result: await executeTool(
-          { definitionKey: tool.definitionKey, config: asConfig(tool.config) },
-          await repository.credentials(user, id),
-          request.body,
-        ),
-      };
-    } catch (error) {
-      return reply.code(502).send({
-        error: {
-          code: "TOOL_EXECUTION_FAILED",
-          message: error instanceof Error ? error.message : "Tool execution failed.",
-        },
-      });
-    }
+    return runTool(request.tenant, id, request.body, reply);
   });
-  app.get("/tools/:id/agents", async (request) => {
+
+  // For the worker, which runs tool steps of a workflow. Members may run a workflow a developer
+  // built, but not call its tools with input of their choosing, so this is not the public route.
+  // The gateway never routes /internal/*; membership is still checked here on every step.
+  app.post("/internal/tools/:id/execute", async (request, reply) => {
     const { id } = ids.parse(request.params);
-    await assertOwned(repository, id, String(request.headers["x-user-id"]));
-    return repository.associations(String(request.headers["x-user-id"]), id);
+    const { userId, organizationId, workspaceId, input, runId, agentId } = workflowStepSchema.parse(request.body);
+    const membership = await resolveMembership(userId, { organizationId, workspaceId }, request.id);
+    if (!membership || !can(membership.role, "runs:create")) {
+      return reply.code(403).send({ error: { code: "FORBIDDEN", message: "Not allowed to run this." } });
+    }
+    if (runId) request.log.info({ runId, agentId, toolId: id }, "agent tool call");
+    return runTool(membership, id, input, reply, { internal: true, byModel: Boolean(agentId) });
   });
-  app.post("/tools/:id/agents", async (request, reply) => {
+
+  // Also for the worker: what to offer an agent's model.
+  app.post("/internal/agents/:id/tools", async (request, reply) => {
     const { id } = ids.parse(request.params);
-    const user = String(request.headers["x-user-id"]);
-    await assertOwned(repository, id, user);
+    const { userId, organizationId, workspaceId, toolIds } = agentToolsSchema.parse(request.body);
+    const membership = await resolveMembership(userId, { organizationId, workspaceId }, request.id);
+    if (!membership || !can(membership.role, "runs:create")) {
+      return reply.code(403).send({ error: { code: "FORBIDDEN", message: "Not allowed to run this." } });
+    }
+    return (await repository.forAgent(membership, id, toolIds)).map(describeForModel);
+  });
+  app.get("/tools/:id/agents", { config: { permission: "tools:read" } }, async (request) => {
+    const { id } = ids.parse(request.params);
+    await findTool(request.tenant, id);
+    return repository.associations(request.tenant, id);
+  });
+  app.post("/tools/:id/agents", { config: { permission: "tools:attach" } }, async (request, reply) => {
+    const { id } = ids.parse(request.params);
+    await findTool(request.tenant, id);
     const association = associateAgentSchema.parse(request.body);
-    if (
-      !(await agentOwnedBy(config.AGENT_SERVICE_URL, association.agentId, user))
-    )
-      throw forbidden();
+    if (!(await agentExists(appConfig.AGENT_SERVICE_URL, appConfig.INTERNAL_API_TOKEN, association.agentId, request.tenant)))
+      throw notFound("Agent");
     await repository.associate(
-      user,
+      request.tenant,
       id,
       association.agentId,
       association.config,
     );
     return reply.code(201).send(association);
   });
-  app.delete("/tools/:id/agents/:agentId", async (request, reply) => {
+  app.delete("/tools/:id/agents/:agentId", { config: { permission: "tools:attach" } }, async (request, reply) => {
     const { id } = ids.parse(request.params);
     const { agentId } = z.object({ agentId: z.uuid() }).parse(request.params);
-    const user = String(request.headers["x-user-id"]);
-    await assertOwned(repository, id, user);
-    if (!(await repository.unassociate(user, id, agentId)))
+    if (!(await repository.unassociate(request.tenant, id, agentId)))
       throw notFound("Tool association");
     return reply.code(204).send();
   });
 }
 
-async function assertOwned(
-  repository: ToolsRepository,
-  id: string,
-  user: string,
-) {
-  const owner = await repository.findOwner(id);
-  if (!owner) throw notFound("Tool");
-  if (owner !== user) throw forbidden();
-}
-async function inaccessible(repository: ToolsRepository, id: string) {
-  if (await repository.findOwner(id)) throw forbidden();
-  return notFound("Tool");
-}
-async function agentOwnedBy(agentUrl: string, agentId: string, userId: string) {
+async function agentExists(agentUrl: string, internalToken: string, agentId: string, scope: TenantScope) {
   const response = await fetch(
-    `${agentUrl.replace(/\/$/, "")}/internal/agents/${agentId}/owner`,
+    `${agentUrl.replace(/\/$/, "")}/internal/agents/${agentId}/lookup`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json", ...internalHeaders(internalToken) },
+      body: JSON.stringify({ organizationId: scope.organizationId, workspaceId: scope.workspaceId }),
+    },
   );
   if (response.status === 404) return false;
   if (!response.ok)
-    throw new Error(`Agent ownership service returned ${response.status}`);
-  return ((await response.json()) as { userId: string }).userId === userId;
+    throw new Error(`Agent lookup returned ${response.status}`);
+  return true;
 }

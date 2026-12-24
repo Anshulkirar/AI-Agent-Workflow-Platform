@@ -1,3 +1,4 @@
+import { tenantHeaders } from "@/lib/organizations/tenant";
 import type { WorkflowRecord, WorkflowInput } from "./types";
 import type { ModelSettings, Workflow } from "@/lib/agents/types";
 
@@ -5,7 +6,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`/api/v1/workflows${path}`, {
     credentials: "include",
     ...init,
-    headers: { "content-type": "application/json", ...init?.headers },
+    headers: { "content-type": "application/json", ...tenantHeaders(), ...init?.headers },
   });
   if (!response.ok) throw new Error(`Workflow request failed (${response.status})`);
   if (response.status === 204) return undefined as T;

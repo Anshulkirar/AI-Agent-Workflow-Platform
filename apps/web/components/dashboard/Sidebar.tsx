@@ -18,10 +18,13 @@ import {
   Wrench,
   X,
 } from "lucide-react";
+import { WorkspaceSwitcher } from "@/components/organizations/WorkspaceSwitcher";
 import { Logo } from "@/components/ui/Logo";
+import { permissionForPath, usePermissions } from "@/lib/organizations/permissions";
 import { cn } from "@/lib/cn";
-import { useBilling } from "@/lib/settings/store";
-import { meterPercent, useUsage } from "@/lib/settings/usage";
+import { subscriptionApi } from "@/lib/subscriptions";
+import { useCurrentPlan } from "@/lib/use-current-plan";
+import { useOrganization } from "@/lib/organizations/context";
 import { DESKTOP_MEDIA_QUERY, useSidebarCollapsed } from "./use-sidebar";
 
 type NavItem = {
@@ -61,6 +64,11 @@ type SidebarProps = {
 export default function Sidebar({ open = false, onClose }: SidebarProps) {
   const pathname = usePathname();
   const tooltip = useCollapsedTooltip();
+  const { can } = usePermissions();
+  const allowed = ({ href }: NavItem) => {
+    const permission = permissionForPath(href);
+    return !permission || can(permission);
+  };
 
   // Close on Escape and lock page scroll while the mobile drawer is open.
   useEffect(() => {
@@ -158,6 +166,7 @@ export default function Sidebar({ open = false, onClose }: SidebarProps) {
         </div>
 
         <div onScroll={tooltip.hide} className="flex-1 overflow-y-auto overflow-x-hidden px-4 pt-4 lg:pt-6">
+          <WorkspaceSwitcher onNavigate={onClose} />
           <div className="relative mb-3 h-4 px-3">
             <p className={cn("text-[10px] font-bold tracking-[0.16em] text-subtle-foreground", fadeWhenCollapsed)}>
               WORKSPACE
@@ -169,7 +178,7 @@ export default function Sidebar({ open = false, onClose }: SidebarProps) {
           </div>
 
           <nav aria-label="Main navigation" className="space-y-1">
-            {navigation.map(renderItem)}
+            {navigation.filter(allowed).map(renderItem)}
           </nav>
         </div>
 
@@ -232,14 +241,31 @@ function useCollapsedTooltip() {
   };
 }
 
-/** Plan + monthly run usage, from Settings → Billing & usage. */
+/** Plan + this month's plan credits, from the API. */
 function PlanUsage({ onNavigate, tooltip }: { onNavigate?: () => void; tooltip: CollapsedTooltip }) {
-  const billing = useBilling();
-  const usage = useUsage();
-  const percent = meterPercent(usage.runs);
-  const limit = usage.runs.limit;
-  const planLabel = `${usage.plan.name} ${billing.status === "trialing" ? "trial" : "workspace"}`;
+  const plan = useCurrentPlan();
+  const { organization } = useOrganization();
+  const { can } = usePermissions();
+  const [credits, setCredits] = useState<{ used: number; limit: number } | null>(null);
+  useEffect(() => {
+    let live = true;
+    setCredits(null);
+    subscriptionApi.usage(organization.id).then(
+      (usage) => live && usage && setCredits({ used: usage.plan_credits_used, limit: usage.plan_credits }),
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [organization.id, plan?.planCode]);
+  // 2147483647 stands for unlimited.
+  const limit = credits && credits.limit < 2147483647 ? credits.limit : null;
+  const used = credits?.used ?? 0;
+  const percent = limit === null ? 0 : Math.min(100, (used / Math.max(limit, 1)) * 100);
+  const planLabel = plan ? `${plan.planName} ${plan.status === "trialing" ? "trial" : "plan"}` : "Plan";
   const meterTone = percent >= 100 ? "bg-danger" : percent >= 80 ? "bg-amber-500" : "bg-primary";
+
+  if (!can("billing:manage")) return null;
 
   return (
     <>
@@ -265,14 +291,17 @@ function PlanUsage({ onNavigate, tooltip }: { onNavigate?: () => void; tooltip: 
           </div>
         )}
         <p className="mt-2.5 text-[11px] leading-4 text-muted-foreground">
-          {usage.runs.used.toLocaleString("en-US")}
-          {limit === null ? " runs this month." : ` of ${limit.toLocaleString("en-US")} monthly runs used.`}
+          {!credits
+            ? "Usage unavailable."
+            : limit === null
+              ? `${used.toLocaleString("en-US")} credits used this month.`
+              : `${used.toLocaleString("en-US")} of ${limit.toLocaleString("en-US")} monthly credits used.`}
         </p>
       </Link>
 
       <Link
         href="/settings/billing"
-        aria-label={`${planLabel}${limit === null ? "" : `, ${Math.round(percent)}% of monthly runs used`}`}
+        aria-label={`${planLabel}${limit === null ? "" : `, ${Math.round(percent)}% of monthly credits used`}`}
         {...tooltip.bind(limit === null ? planLabel : `${planLabel} · ${Math.round(percent)}% used`)}
         className="relative hidden size-10 flex-col items-center justify-center gap-1 rounded-xl border border-border bg-muted/60 transition-colors hover:border-primary/40 collapsed:flex"
       >

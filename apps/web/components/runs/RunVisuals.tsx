@@ -9,6 +9,7 @@ import type { RunSource, RunStatus, StepStatus } from "@/lib/runs/types";
 import { useWorkflows } from "@/lib/workflows/store";
 
 const statusIcons = {
+  queued: CircleDashed,
   running: LoaderCircle,
   success: CircleCheck,
   failed: CircleX,

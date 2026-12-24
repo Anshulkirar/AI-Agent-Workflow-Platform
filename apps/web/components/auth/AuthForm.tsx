@@ -19,6 +19,7 @@ import { buttonVariants } from "@/components/ui/button";
 import { AuthRequestError, authClient, safeRedirectPath } from "@/lib/auth/client";
 import { cn } from "@/lib/cn";
 import { FormField } from "./FormField";
+import { TwoFactorStep } from "./TwoFactorStep";
 
 type Mode = "login" | "signup";
 
@@ -123,9 +124,14 @@ export function AuthForm({ mode }: { mode: Mode }) {
   const [status, setStatus] = useState<"idle" | "loading" | "success">("idle");
   const [showPassword, setShowPassword] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  // Set when the password was right and the account also needs a code.
+  const [challengeToken, setChallengeToken] = useState<string | null>(null);
   // Errors the server reported for specific fields (e.g. email already registered).
   const [serverErrors, setServerErrors] = useState<Errors>({});
   const timers = useRef<number[]>([]);
+  // "?next=…" is read after mount; the server render has no query to preserve.
+  const [query, setQuery] = useState("");
+  useEffect(() => setQuery(window.location.search), []);
 
   useEffect(() => {
     const pending = timers.current;
@@ -195,7 +201,12 @@ export function AuthForm({ mode }: { mode: Mode }) {
       if (mode === "signup") {
         await authClient.register({ name: values.name, email: values.email, password: values.password });
       } else {
-        await authClient.login({ email: values.email, password: values.password, remember: values.remember });
+        const result = await authClient.login({ email: values.email, password: values.password, remember: values.remember });
+        if ("twoFactorRequired" in result) {
+          setStatus("idle");
+          setChallengeToken(result.challengeToken);
+          return;
+        }
       }
       finish();
     } catch (error) {
@@ -219,6 +230,19 @@ export function AuthForm({ mode }: { mode: Mode }) {
       {showPassword ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
     </button>
   );
+
+  if (challengeToken) {
+    return (
+      <TwoFactorStep
+        challengeToken={challengeToken}
+        onSignedIn={finish}
+        onRestart={(reason) => {
+          setChallengeToken(null);
+          setNotice(reason ?? null);
+        }}
+      />
+    );
+  }
 
   return (
     <div>
@@ -273,15 +297,9 @@ export function AuthForm({ mode }: { mode: Mode }) {
             disabled={busy}
             labelAction={
               mode === "login" ? (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setNotice("Password reset isn't available yet.")
-                  }
-                  className="text-xs font-semibold text-primary hover:underline"
-                >
+                <Link href="/forgot-password" className="text-xs font-semibold text-primary hover:underline">
                   Forgot password?
-                </button>
+                </Link>
               ) : undefined
             }
           />
@@ -424,7 +442,7 @@ export function AuthForm({ mode }: { mode: Mode }) {
 
       <p className="mt-8 text-center text-sm text-muted-foreground">
         {text.switchText}{" "}
-        <Link href={text.switchHref} className="font-semibold text-primary hover:underline">
+        <Link href={`${text.switchHref}${query}`} className="font-semibold text-primary hover:underline">
           {text.switchLabel}
         </Link>
       </p>

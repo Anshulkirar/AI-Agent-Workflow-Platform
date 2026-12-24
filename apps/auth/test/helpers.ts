@@ -17,6 +17,8 @@ export function testDatabaseUrl(): string {
 /** A real app on the test database. Rate limits are high unless a test lowers them. */
 export async function setupTestApp(env: Record<string, string> = {}) {
   const config = loadConfig({
+    INTERNAL_API_TOKEN: "test-internal-token-of-at-least-32-characters",
+    TOTP_ENCRYPTION_KEY: "test-totp-encryption-key-of-32-chars-min",
     NODE_ENV: "test",
     LOG_LEVEL: "silent",
     AUTH_DATABASE_URL: testDatabaseUrl(),
@@ -31,7 +33,7 @@ export async function setupTestApp(env: Record<string, string> = {}) {
   return {
     app,
     db,
-    reset: () => db.query("TRUNCATE users, sessions"),
+    reset: () => db.query("TRUNCATE users, sessions, organizations CASCADE"),
     close: async () => {
       await app.close();
       await db.end();

@@ -13,7 +13,7 @@ const notRun = (step: RunStep) => step.status === "pending" || (step.status === 
 
 function kindLabel(step: RunStep) {
   if (step.kind === "system") return "System";
-  if (step.kind === "tool") return `Tool · ${toolsById.get(step.toolId ?? "")?.name ?? "Custom"}`;
+  if (step.kind === "tool") return step.toolId ? `Tool · ${toolsById.get(step.toolId)?.name ?? "Custom"}` : "Tool call";
   return getNodeVisual({ kind: step.kind }).subtitle;
 }
 

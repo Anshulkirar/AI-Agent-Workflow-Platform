@@ -27,6 +27,7 @@ import { StatTile } from "@/components/ui/PageKit";
 import { DropdownMenu } from "@/components/ui/DropdownMenu";
 import { Select } from "@/components/ui/Field";
 import { RelativeTime } from "@/components/ui/RelativeTime";
+import { usePermissions } from "@/lib/organizations/permissions";
 import { cn } from "@/lib/cn";
 import { formatDuration } from "@/lib/runs/format";
 import { triggerMeta } from "@/lib/workflows/catalog";
@@ -57,6 +58,8 @@ const columns = "lg:grid-cols-[28px_minmax(0,1.5fr)_minmax(0,1.3fr)_96px_minmax(
 
 export function WorkflowsList() {
   const workflows = useWorkflows();
+  const { can } = usePermissions();
+  const canEdit = can("workflows:write");
   const { menuItems, runNow, canRun, setStatus, requestDelete, dialog } = useWorkflowActions();
   const [filter, setFilter] = useState<Filter>("all");
   const [trigger, setTrigger] = useState<"all" | TriggerType>("all");
@@ -134,10 +137,12 @@ export function WorkflowsList() {
           <h1 className="text-2xl font-bold tracking-tight sm:text-[28px]">Workflows</h1>
           <p className="mt-1.5 text-sm text-muted-foreground">Orchestrate agents, tools and logic into automated pipelines.</p>
         </div>
-        <Link href="/workflows/new" className={buttonVariants({ className: "self-start sm:self-auto" })}>
-          <Plus size={16} />
-          Create Workflow
-        </Link>
+        {canEdit && (
+          <Link href="/workflows/new" className={buttonVariants({ className: "self-start sm:self-auto" })}>
+            <Plus size={16} />
+            Create Workflow
+          </Link>
+        )}
       </header>
 
       <section aria-label="Workflow statistics" className="grid grid-cols-2 gap-3 lg:grid-cols-4">
@@ -276,10 +281,12 @@ export function WorkflowsList() {
             >
               Clear filters
             </button>
-            <Link href="/workflows/new" className={buttonVariants({ size: "sm" })}>
-              <Plus size={14} />
-              New workflow
-            </Link>
+            {canEdit && (
+              <Link href="/workflows/new" className={buttonVariants({ size: "sm" })}>
+                <Plus size={14} />
+                New workflow
+              </Link>
+            )}
           </div>
         </div>
       ) : view === "table" ? (
@@ -288,6 +295,7 @@ export function WorkflowsList() {
             <input
               type="checkbox"
               aria-label="Select all workflows"
+              disabled={!canEdit}
               checked={allVisibleSelected}
               onChange={() =>
                 setSelected(allVisibleSelected ? new Set() : new Set(visible.map((workflow) => workflow.id)))
@@ -316,6 +324,7 @@ export function WorkflowsList() {
                 <input
                   type="checkbox"
                   aria-label={`Select ${workflow.name}`}
+                  disabled={!canEdit}
                   checked={selected.has(workflow.id)}
                   onChange={() => toggle(workflow.id)}
                   className="relative z-10 size-4 accent-[var(--primary)]"
@@ -360,7 +369,7 @@ export function WorkflowsList() {
                     onClick={() => runNow(workflow)}
                     disabled={!canRun(workflow)}
                     aria-label={`Run ${workflow.name} now`}
-                    title={canRun(workflow) ? "Run now" : "Publish the workflow to run it"}
+                    title={canRun(workflow) ? "Run now" : can("runs:create") ? "Publish the workflow to run it" : "Your role can't run workflows"}
                     className="flex size-8 items-center justify-center rounded-lg text-muted-foreground transition hover:bg-primary-soft hover:text-primary disabled:pointer-events-none disabled:opacity-40"
                   >
                     <Play size={14} className="fill-current" />
@@ -389,6 +398,7 @@ export function WorkflowsList() {
                   <input
                     type="checkbox"
                     aria-label={`Select ${workflow.name}`}
+                    disabled={!canEdit}
                     checked={selected.has(workflow.id)}
                     onChange={() => toggle(workflow.id)}
                     className="ml-1 size-4 accent-[var(--primary)]"
@@ -425,9 +435,11 @@ export function WorkflowsList() {
                   <Play size={13} className="fill-current" />
                   Run now
                 </button>
-                <Link href={`/workflows/${workflow.id}/builder`} className={buttonVariants({ size: "sm", className: "flex-1" })}>
-                  Open builder
-                </Link>
+                {canEdit && (
+                  <Link href={`/workflows/${workflow.id}/builder`} className={buttonVariants({ size: "sm", className: "flex-1" })}>
+                    Open builder
+                  </Link>
+                )}
               </div>
             </article>
           ))}

@@ -1,7 +1,6 @@
 import { CircleCheck, CircleX, Clock3, FileText, Globe, LoaderCircle, Type } from "lucide-react";
 import { cn } from "@/lib/cn";
-import { fileKinds } from "@/lib/knowledge/files";
-import { describeStage } from "@/lib/knowledge/ingest";
+import { describeStage, fileKinds } from "@/lib/knowledge/files";
 import type { KnowledgeDoc } from "@/lib/knowledge/types";
 
 export function sourceLabel(doc: Pick<KnowledgeDoc, "type" | "fileKind">) {

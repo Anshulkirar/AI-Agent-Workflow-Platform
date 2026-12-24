@@ -5,6 +5,7 @@ import { Activity, Clock3, Plus } from "lucide-react";
 import { DropdownMenu, type MenuItem } from "@/components/ui/DropdownMenu";
 import { RelativeTime } from "@/components/ui/RelativeTime";
 import { Switch } from "@/components/ui/Switch";
+import { usePermissions } from "@/lib/organizations/permissions";
 import type { Agent } from "@/lib/agents/types";
 import { cn } from "@/lib/cn";
 import { AgentAvatar, AgentStatusBadge, ToolStack } from "./AgentVisuals";
@@ -17,7 +18,8 @@ type AgentItemProps = {
 };
 
 function ActiveSwitch({ agent, onToggle }: Pick<AgentItemProps, "agent" | "onToggle">) {
-  const toggleable = agent.status === "active" || agent.status === "inactive";
+  const { can } = usePermissions();
+  const toggleable = can("agents:write") && (agent.status === "active" || agent.status === "inactive");
   return (
     <Switch
       size="sm"
@@ -25,7 +27,7 @@ function ActiveSwitch({ agent, onToggle }: Pick<AgentItemProps, "agent" | "onTog
       onCheckedChange={onToggle}
       disabled={!toggleable}
       label={`${agent.name} enabled`}
-      title={toggleable ? undefined : agent.status === "draft" ? "Publish the draft to enable it" : "Restore the agent to enable it"}
+      title={toggleable ? undefined : !can("agents:write") ? "Your role can't change agents" : agent.status === "draft" ? "Publish the draft to enable it" : "Restore the agent to enable it"}
       className="relative z-10"
     />
   );
@@ -44,7 +46,7 @@ export function AgentCard({ agent, menuItems, onToggle, index = 0 }: AgentItemPr
         <AgentAvatar icon={agent.icon} color={agent.color} />
         <div className="relative z-10 flex items-center gap-1">
           {agent.status !== "active" && <AgentStatusBadge status={agent.status} />}
-          <DropdownMenu label={`Actions for ${agent.name}`} items={menuItems} />
+          {menuItems.length > 0 && <DropdownMenu label={`Actions for ${agent.name}`} items={menuItems} />}
         </div>
       </div>
 
@@ -114,7 +116,7 @@ export function AgentRow({ agent, menuItems, onToggle }: AgentItemProps) {
       </p>
       <div className="relative z-10 flex items-center gap-2">
         <ActiveSwitch agent={agent} onToggle={onToggle} />
-        <DropdownMenu label={`Actions for ${agent.name}`} items={menuItems} />
+        {menuItems.length > 0 && <DropdownMenu label={`Actions for ${agent.name}`} items={menuItems} />}
       </div>
     </li>
   );

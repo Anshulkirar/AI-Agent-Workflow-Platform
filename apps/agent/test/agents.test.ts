@@ -1,12 +1,10 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
-import type { Pool } from "@agentflow/db";
 import { agent, headers, setupTestApp } from "./helpers.js";
 let app: FastifyInstance;
-let db: Pool;
 let reset: () => Promise<unknown>;
 let close: () => Promise<void>;
-beforeAll(async () => ({ app, db, reset, close } = await setupTestApp()));
+beforeAll(async () => ({ app, reset, close } = await setupTestApp()));
 beforeEach(async () => reset());
 afterAll(async () => close());
 const create = (owner = "11111111-1111-4111-8111-111111111111") =>
@@ -51,11 +49,24 @@ describe("agent CRUD and ownership", () => {
           headers: headers("22222222-2222-4222-8222-222222222222"),
         })
       ).statusCode,
-    ).toBe(403);
+    ).toBe(404);
     expect(
       (await app.inject({ url: `/agents/${id}`, headers: headers() }))
         .statusCode,
     ).toBe(200);
+  });
+  it("gives the worker the current version snapshot, only inside the workspace", async () => {
+    const owner = "11111111-1111-4111-8111-111111111111";
+    const id = (await create()).json().id;
+    await app.inject({ method: "PATCH", url: `/agents/${id}`, headers: headers(), payload: { instructions: "New.", settings: { ...agent.settings, temperature: 0.3 } } });
+    const definition = (workspaceId: string) =>
+      app.inject({ method: "POST", url: `/internal/agents/${id}/definition`, headers: { "x-internal-token": "test-internal-token-of-at-least-32-characters" }, payload: { organizationId: owner, workspaceId } });
+    expect((await definition(owner)).json()).toMatchObject({
+      version: 2,
+      instructions: "New.",
+      settings: { model: "gpt-4o-mini", temperature: 0.3 },
+    });
+    expect((await definition("22222222-2222-4222-8222-222222222222")).statusCode).toBe(404);
   });
   it("versions and activates configuration", async () => {
     const id = (await create()).json().id;

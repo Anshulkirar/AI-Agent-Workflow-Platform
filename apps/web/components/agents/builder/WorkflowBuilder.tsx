@@ -71,7 +71,8 @@ export type WorkflowBuilderProps = {
   runSource: RunSource;
   /** Additional palette entries (e.g. agents usable as nodes). */
   extraTemplates?: NodeTemplate[];
-  onSave: (graph: Workflow, settings: ModelSettings) => void;
+  /** A returned promise is awaited; rejecting keeps the canvas marked as unsaved. */
+  onSave: (graph: Workflow, settings: ModelSettings) => void | Promise<void>;
   onRunComplete?: (run: Run) => void;
   /** Heading of the side panel when no node is selected. */
   settingsTitle?: string;
@@ -268,9 +269,15 @@ export function WorkflowBuilder({
   const save = useCallback(() => {
     if (saving) return;
     setSaving(true);
-    window.setTimeout(() => {
+    window.setTimeout(async () => {
       const graph = toWorkflow(getNodes(), getEdges());
-      onSave(graph, settings);
+      try {
+        await onSave(graph, settings);
+      } catch (error) {
+        setSaving(false);
+        toast({ tone: "error", title: "Could not save", description: error instanceof Error ? error.message : undefined }, 8000);
+        return;
+      }
       setSaving(false);
       setDirty(false);
       setSavedAt(new Date().toISOString());

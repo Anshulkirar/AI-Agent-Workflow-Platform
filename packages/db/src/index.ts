@@ -9,12 +9,13 @@ export type Queryable = pg.Pool | pg.PoolClient;
 
 export type CreatePoolOptions = {
   max?: number;
+  connectionTimeoutMillis?: number;
   /** Called when an idle client errors (e.g. the database restarts). Without a listener Node would crash. */
   onError?: (error: Error) => void;
 };
 
 export function createPool(connectionString: string, options: CreatePoolOptions = {}): Pool {
-  const pool = new pg.Pool({ connectionString, max: options.max ?? 10 });
+  const pool = new pg.Pool({ connectionString, max: options.max ?? 10, connectionTimeoutMillis: options.connectionTimeoutMillis });
   pool.on("error", options.onError ?? ((error) => console.error("[db] idle client error", error)));
   return pool;
 }

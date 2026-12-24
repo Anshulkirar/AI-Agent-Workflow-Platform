@@ -1,78 +1,53 @@
-import type { NodeConfigValue } from "@/lib/agents/types";
-import { createCollectionStore, makeId } from "@/lib/create-store";
-import { defaultConnectionConfig, toolMeta } from "./catalog";
-import { seedInstalls } from "./seed";
-import type { ConnectionStatus, CustomToolDefinition, ToolInstall } from "./types";
+import { createRemoteList } from "@/lib/agents/remote-list";
+import { toolsApi } from "./api";
+import { catalogId } from "./catalog";
+import type { Tool, ToolDefinition, ToolSettings } from "./types";
 
-const collection = createCollectionStore<ToolInstall>({ key: "agentflow-tools-v1", seed: seedInstalls });
-
-export const useToolInstalls = collection.useAll;
-
-export function useToolInstall(id: string) {
-  return useToolInstalls().find((install) => install.id === id);
+// Earlier versions kept demo tools, credentials included, in the browser.
+if (typeof window !== "undefined") {
+  try {
+    Object.keys(window.localStorage)
+      .filter((key) => key.startsWith("agentflow-tools-v1"))
+      .forEach((key) => window.localStorage.removeItem(key));
+  } catch {}
 }
 
-const now = () => new Date().toISOString();
+const tools = createRemoteList(toolsApi.list);
+const definitions = createRemoteList<ToolDefinition>(toolsApi.definitions);
 
+export const useToolList = tools.useList;
+export const reloadTools = tools.load;
+export const useDefinitionList = definitions.useList;
+export const reloadDefinitions = definitions.load;
+
+/** Which catalogue entries are connected, for screens that only need that. */
+export function useToolInstalls() {
+  return tools.useList().items.map((tool) => ({ id: catalogId(tool.definitionKey), enabled: tool.enabled, status: tool.status }));
+}
+
+const put = (tool: Tool) =>
+  tools.change((items) => (items.some((item) => item.id === tool.id) ? items.map((item) => (item.id === tool.id ? tool : item)) : [tool, ...items]));
+
+/** Every change is applied only once the server has accepted it. */
 export const toolStore = {
-  get: (id: string) => collection.read().find((install) => install.id === id),
-
-  /** Installs a catalog tool; tools without settings connect immediately. */
-  install(id: string): ToolInstall {
-    const fields = toolMeta[id]?.connection ?? [];
-    const timestamp = now();
-    const install: ToolInstall = {
-      id,
-      enabled: true,
-      status: fields.some((field) => field.required) ? "needs_setup" : "connected",
-      config: defaultConnectionConfig(fields),
-      lastTestedAt: null,
-      calls7d: 0,
-      avgLatencyMs: 0,
-      errorRate: 0,
-      installedAt: timestamp,
-      updatedAt: timestamp,
-    };
-    collection.write([install, ...collection.read()]);
-    return install;
+  async create(input: ToolSettings & { definitionKey: string }) {
+    const tool = await toolsApi.create(input);
+    put(tool);
+    return tool;
   },
-
-  createCustom(definition: CustomToolDefinition): ToolInstall {
-    const timestamp = now();
-    const install: ToolInstall = {
-      id: `custom-${makeId(definition.name)}`,
-      enabled: true,
-      status: "needs_setup",
-      config: {},
-      lastTestedAt: null,
-      calls7d: 0,
-      avgLatencyMs: 0,
-      errorRate: 0,
-      installedAt: timestamp,
-      updatedAt: timestamp,
-      custom: definition,
-    };
-    collection.write([install, ...collection.read()]);
-    return install;
+  async update(id: string, changes: Partial<ToolSettings> & { enabled?: boolean }) {
+    const tool = await toolsApi.update(id, changes);
+    put(tool);
+    return tool;
   },
-
-  update(id: string, patch: Partial<Omit<ToolInstall, "id">>) {
-    collection.update(id, { ...patch, updatedAt: now() });
+  /** Runs the connection test on the server and returns the tool with its new status. */
+  async test(id: string) {
+    const tool = await toolsApi.test(id);
+    put(tool);
+    return tool;
   },
-
-  setEnabled(id: string, enabled: boolean) {
-    this.update(id, { enabled });
+  async remove(id: string) {
+    await toolsApi.remove(id);
+    tools.change((items) => items.filter((item) => item.id !== id));
   },
-
-  /** Saving changed settings invalidates the previous connection test. */
-  saveConfig(id: string, config: Record<string, NodeConfigValue>, status: ConnectionStatus = "needs_setup") {
-    this.update(id, { config, status, error: undefined });
-  },
-
-  recordTest(id: string, ok: boolean, error?: string) {
-    this.update(id, { status: ok ? "connected" : "error", error: ok ? undefined : error, lastTestedAt: now() });
-  },
-
-  remove: (id: string) => collection.remove(id),
-  restore: collection.restore,
 };

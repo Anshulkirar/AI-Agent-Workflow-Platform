@@ -1,4 +1,6 @@
 import { createPool } from "@agentflow/db";
+import type { ResolveEntitlements, ResolveMembership } from "@agentflow/tenancy";
+import type { TenantContext } from "@agentflow/types";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 
@@ -14,14 +16,40 @@ export function testDatabaseUrl() {
     );
   return url;
 }
-export async function setupTestApp() {
+/**
+ * Stands in for the auth service. Users listed in `memberships` can use exactly those scopes;
+ * anyone else owns a personal workspace whose ids equal their user id.
+ */
+function fakeMembership(memberships: TenantContext[]): ResolveMembership {
+  return async (userId, requested) => {
+    const own = memberships.filter((item) => item.userId === userId);
+    const scopes = own.length
+      ? own
+      : [{ organizationId: userId, workspaceId: userId, role: "owner" as const }];
+    const match = scopes.find(
+      (item) =>
+        (!requested.organizationId || item.organizationId === requested.organizationId) &&
+        (!requested.workspaceId || item.workspaceId === requested.workspaceId),
+    );
+    if (!match) return null;
+    const { organizationId, workspaceId, role } = match;
+    return { organizationId, workspaceId, role };
+  };
+}
+const unlimited: ResolveEntitlements = async () => ({
+  planCode: "enterprise",
+  planName: "Enterprise",
+  entitlements: { agents: -1, workflows: -1, team_members: -1, knowledge_gb: -1 },
+});
+export async function setupTestApp(memberships: TenantContext[] = [], resolveEntitlements = unlimited) {
   const config = loadConfig({
+    INTERNAL_API_TOKEN: "test-internal-token-of-at-least-32-characters",
     NODE_ENV: "test",
     LOG_LEVEL: "silent",
     WORKFLOW_DATABASE_URL: testDatabaseUrl(),
   });
   const db = createPool(config.WORKFLOW_DATABASE_URL, { max: 4 });
-  const app = buildApp({ config, db });
+  const app = buildApp({ config, db, resolveMembership: fakeMembership(memberships), resolveEntitlements });
   await app.ready();
   return {
     app,

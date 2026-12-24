@@ -36,7 +36,7 @@ export const toolPatchSchema = z.object({
   outputSchema: jsonSchema.optional(),
 });
 export const connectionTestSchema = z.object({
-  status: connectionStatusSchema,
+  status: connectionStatusSchema.default("connected"),
   error: z.string().trim().max(2000).optional(),
 });
 export const associateAgentSchema = z.object({

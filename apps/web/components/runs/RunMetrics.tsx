@@ -3,21 +3,21 @@
 import { Gauge, Layers, Timer, Wrench, Zap } from "lucide-react";
 import { Card, CardHeader } from "@/components/dashboard/Card";
 import { formatDuration } from "@/lib/runs/format";
-import { useRuns } from "@/lib/runs/store";
+import { isActive, useRuns } from "@/lib/runs/store";
 import type { Run } from "@/lib/runs/types";
 import { BarList, RecentRunsComparison, TokenSplit } from "./RunCharts";
 
 export function RunMetrics({ run, elapsedMs }: { run: Run; elapsedMs: number }) {
   const runs = useRuns();
-  const running = run.status === "running";
+  const running = isActive(run);
   const duration = running ? elapsedMs : run.durationMs;
-  const tokens = run.steps.reduce((sum, step) => sum + step.tokens, 0);
+  const tokens = run.promptTokens + run.completionTokens;
   const executed = run.steps.filter((step) => step.status === "success" || step.status === "failed");
   const toolCalls = run.steps.filter((step) => step.kind === "tool" && step.status !== "pending" && step.status !== "skipped").length;
   const slowest = [...executed].sort((a, b) => b.durationMs - a.durationMs)[0];
   // Chronological, oldest first, last 12 runs of the same source.
   const history = runs
-    .filter((item) => item.source.id === run.source.id && item.status !== "running")
+    .filter((item) => item.source.id === run.source.id && !isActive(item))
     .slice(0, 12)
     .reverse();
 
@@ -59,8 +59,8 @@ export function RunMetrics({ run, elapsedMs }: { run: Run; elapsedMs: number }) 
         <Card>
           <CardHeader title="Token usage" subtitle={`${tokens.toLocaleString("en-US")} tokens in total`} />
           <TokenSplit
-            prompt={running ? Math.round(tokens * 0.68) : run.promptTokens}
-            completion={running ? tokens - Math.round(tokens * 0.68) : run.completionTokens}
+            prompt={run.promptTokens}
+            completion={run.completionTokens}
           />
           <div className="mt-6 border-t border-border pt-5">
             <p className="mb-3 text-xs font-semibold uppercase tracking-wider text-subtle-foreground">By step</p>

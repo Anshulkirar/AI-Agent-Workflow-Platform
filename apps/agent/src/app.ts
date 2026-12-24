@@ -1,4 +1,13 @@
+import { observabilityOptions, registerObservability } from "@agentflow/observability";
 import type { Pool } from "@agentflow/db";
+import {
+  createEntitlementsResolver,
+  createMembershipResolver,
+  type ResolveEntitlements,
+  registerTenancy,
+  type ResolveMembership,
+  registerSecurityHeaders,
+} from "@agentflow/tenancy";
 import Fastify, { type FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { Config } from "./config.js";
@@ -6,27 +15,59 @@ import { registerErrorHandling } from "./errors.js";
 import { AgentsRepository } from "./modules/agents/agents.repository.js";
 import { agentsRoutes } from "./modules/agents/agents.routes.js";
 
-export type AppDeps = { config: Config; db: Pool };
+export type AppDeps = {
+  config: Config;
+  db: Pool;
+  /** Defaults to asking the auth service; tests pass a fake. */
+  resolveMembership?: ResolveMembership;
+  /** Defaults to asking the auth service; tests pass a fake. */
+  resolveEntitlements?: ResolveEntitlements;
+};
 
-export function buildApp({ config, db }: AppDeps): FastifyInstance {
+export function buildApp({
+  config,
+  db,
+  resolveMembership = createMembershipResolver(config.AUTH_SERVICE_URL, config.INTERNAL_API_TOKEN),
+  resolveEntitlements = createEntitlementsResolver(config.AUTH_SERVICE_URL, config.INTERNAL_API_TOKEN),
+}: AppDeps): FastifyInstance {
   const app = Fastify({
-    logger: { level: config.LOG_LEVEL },
+    ...observabilityOptions("agent", config.LOG_LEVEL),
     trustProxy: true,
-    requestIdHeader: "x-request-id",
     bodyLimit: 256 * 1024,
   });
+  registerObservability(app);
+  registerSecurityHeaders(app, { production: config.NODE_ENV === "production" });
 
   registerErrorHandling(app);
+  registerTenancy(app, resolveMembership, config.INTERNAL_API_TOKEN);
   const repository = new AgentsRepository(db);
-  agentsRoutes(app, repository);
-  app.get("/internal/agents/:id/owner", async (request, reply) => {
+  agentsRoutes(app, repository, resolveEntitlements);
+  // "Does this agent exist in this workspace?" POST, so that fetching a user-supplied URL can't reach it.
+  app.post("/internal/agents/:id/lookup", async (request, reply) => {
     const { id } = z.object({ id: z.uuid() }).parse(request.params);
-    const owner = await repository.findOwner(id);
-    if (!owner)
+    const scope = z
+      .object({ organizationId: z.uuid(), workspaceId: z.uuid() })
+      .parse(request.body);
+    const agent = await repository.find(scope, id);
+    if (!agent)
       return reply
         .code(404)
         .send({ error: { code: "NOT_FOUND", message: "Agent not found." } });
-    return { userId: owner };
+    return { id, name: agent.name };
+  });
+  // What the worker needs to execute an agent: the current version snapshot, in this workspace only.
+  app.post("/internal/agents/:id/definition", async (request, reply) => {
+    const { id } = z.object({ id: z.uuid() }).parse(request.params);
+    const scope = z
+      .object({ organizationId: z.uuid(), workspaceId: z.uuid() })
+      .parse(request.body);
+    const agent = await repository.find(scope, id);
+    if (!agent)
+      return reply
+        .code(404)
+        .send({ error: { code: "NOT_FOUND", message: "Agent not found." } });
+    const { version, instructions, tools, knowledge, settings } = agent;
+    return { id, version, instructions, tools, knowledge, settings };
   });
   app.get("/health", async (_request, reply) => {
     try {

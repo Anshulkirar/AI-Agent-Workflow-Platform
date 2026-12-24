@@ -1,6 +1,8 @@
+import { canOnResource } from "@agentflow/types";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { forbidden, notFound, unauthenticated } from "../../errors.js";
+import { AppError, forbidden, notFound } from "../../errors.js";
+import type { ResolveEntitlements } from "@agentflow/tenancy";
 import {
   createVersionSchema,
   workflowInputSchema,
@@ -9,141 +11,120 @@ import {
 } from "./workflows.schemas.js";
 import { WorkflowsRepository } from "./workflows.repository.js";
 
-const idSchema = z.uuid();
-const userIdSchema = z.uuid();
+const ids = z.object({ id: z.uuid() });
+const versionIds = z.object({
+  id: z.uuid(),
+  version: z.coerce.number().int().positive(),
+});
+const scopeSchema = z.object({
+  organizationId: z.uuid(),
+  workspaceId: z.uuid(),
+});
 
+// `request.tenant` is verified by registerTenancy (see app.ts). A workflow in another organization or
+// workspace is indistinguishable from one that doesn't exist: both are 404.
 export function workflowsRoutes(
   app: FastifyInstance,
   repository: WorkflowsRepository,
+  resolveEntitlements: ResolveEntitlements,
 ) {
-  app.addHook("preHandler", async (request) => {
-    if (request.url === "/health" || request.url.startsWith("/internal/")) return;
-    const raw = request.headers["x-user-id"];
-    const userId = Array.isArray(raw) ? raw[0] : raw;
-    const parsed = userIdSchema.safeParse(userId);
-    if (!parsed.success) throw unauthenticated();
-    request.headers["x-user-id"] = parsed.data;
-  });
-
-  app.post("/workflows", async (request, reply) => {
-    const workflow = await repository.create(
-      String(request.headers["x-user-id"]),
-      workflowInputSchema.parse(request.body) as never,
-    );
+  // Fail closed: without the plan, nothing is created.
+  const planOf = (organizationId: string, requestId: string) =>
+    resolveEntitlements(organizationId, requestId).catch(() => {
+      throw new AppError(503, "SERVICE_UNAVAILABLE", "Your plan limits could not be checked. Try again shortly.");
+    });
+  app.post("/workflows", { config: { permission: "workflows:write" } }, async (request, reply) => {
+    const input = workflowInputSchema.parse(request.body) as never;
+    const plan = await planOf(request.tenant.organizationId, request.id);
+    const workflow = await repository.create(request.tenant, input, plan);
     return reply.code(201).send(workflow);
   });
 
-  app.get("/workflows", async (request) =>
-    repository.list(String(request.headers["x-user-id"])),
-  );
-  app.get("/workflows/:id", async (request, reply) => {
-    const { id } = z.object({ id: idSchema }).parse(request.params);
-    const workflow = await repository.find(
-      String(request.headers["x-user-id"]),
-      id,
-    );
-    if (!workflow) {
-      if (await repository.findOwner(id)) throw forbidden();
-      throw notFound("Workflow");
-    }
+  app.get("/workflows", { config: { permission: "workflows:read" } }, async (request) => repository.list(request.tenant));
+  app.get("/workflows/:id", { config: { permission: "workflows:read" } }, async (request) => {
+    const { id } = ids.parse(request.params);
+    const workflow = await repository.find(request.tenant, id);
+    if (!workflow) throw notFound("Workflow");
     return workflow;
   });
-  app.put("/workflows/:id", async (request, reply) => {
-    const { id } = z.object({ id: idSchema }).parse(request.params);
-    const userId = String(request.headers["x-user-id"]);
-    if (!(await repository.findOwner(id))) throw notFound("Workflow");
-    if ((await repository.findOwner(id)) !== userId) throw forbidden();
-    return repository.update(
-      userId,
+  app.put("/workflows/:id", { config: { permission: "workflows:write" } }, async (request) => {
+    const { id } = ids.parse(request.params);
+    const workflow = await repository.update(
+      request.tenant,
       id,
       workflowUpdateSchema.parse(request.body),
     );
+    if (!workflow) throw notFound("Workflow");
+    return workflow;
   });
-  app.patch("/workflows/:id", async (request, reply) => {
-    const { id } = z.object({ id: idSchema }).parse(request.params);
-    const userId = String(request.headers["x-user-id"]);
-    if (!(await repository.findOwner(id))) throw notFound("Workflow");
-    if ((await repository.findOwner(id)) !== userId) throw forbidden();
+  app.patch("/workflows/:id", { config: { permission: "workflows:write" } }, async (request) => {
+    const { id } = ids.parse(request.params);
     const workflow = await repository.update(
-      userId,
+      request.tenant,
       id,
       workflowPatchSchema.parse(request.body),
     );
-    return (
-      workflow ??
-      reply
-        .code(404)
-        .send({ error: { code: "NOT_FOUND", message: "Workflow not found." } })
-    );
+    if (!workflow) throw notFound("Workflow");
+    return workflow;
   });
-  app.delete("/workflows/:id", async (request, reply) => {
-    const { id } = z.object({ id: idSchema }).parse(request.params);
-    const userId = String(request.headers["x-user-id"]);
-    if (!(await repository.findOwner(id))) throw notFound("Workflow");
-    if ((await repository.findOwner(id)) !== userId) throw forbidden();
-    await repository.remove(userId, id);
+  app.delete("/workflows/:id", { config: { permission: "workflows:delete" } }, async (request, reply) => {
+    const { id } = ids.parse(request.params);
+    const workflow = await repository.find(request.tenant, id);
+    if (!workflow) throw notFound("Workflow");
+    // Resource level: you may delete what you created; anyone else's takes workflows:delete_any.
+    if (!canOnResource(request.tenant, workflow.ownerId, "workflows:delete_any")) {
+      throw forbidden("You can only delete workflows you created.");
+    }
+    if (!(await repository.remove(request.tenant, id))) throw notFound("Workflow");
     return reply.code(204).send();
   });
 
-  app.get("/workflows/:id/versions", async (request) => {
-    const { id } = z.object({ id: idSchema }).parse(request.params);
-    const userId = String(request.headers["x-user-id"]);
-    if (!(await repository.findOwner(id))) throw notFound("Workflow");
-    if ((await repository.findOwner(id)) !== userId) throw forbidden();
-    return repository.versions(userId, id);
+  app.get("/workflows/:id/versions", { config: { permission: "workflows:read" } }, async (request) => {
+    const { id } = ids.parse(request.params);
+    if (!(await repository.find(request.tenant, id)))
+      throw notFound("Workflow");
+    return repository.versions(request.tenant, id);
   });
-  app.post("/workflows/:id/versions", async (request, reply) => {
-    const { id } = z.object({ id: idSchema }).parse(request.params);
-    const userId = String(request.headers["x-user-id"]);
-    if (!(await repository.findOwner(id))) throw notFound("Workflow");
-    if ((await repository.findOwner(id)) !== userId) throw forbidden();
+  app.post("/workflows/:id/versions", { config: { permission: "workflows:write" } }, async (request, reply) => {
+    const { id } = ids.parse(request.params);
     const body = createVersionSchema.parse(request.body);
-    const workflow = await repository.find(userId, id);
+    const workflow = await repository.find(request.tenant, id);
+    if (!workflow) throw notFound("Workflow");
+    const settings = body.settings ?? workflow.settings;
     const version = await repository.createVersion(
-      userId,
+      request.tenant,
       id,
       body.graph,
-      body.settings ?? workflow?.settings,
+      settings,
       body.changelog,
     );
     return reply.code(201).send({
       workflowId: id,
       version,
       graph: body.graph,
-      settings: body.settings ?? workflow?.settings,
+      settings,
       changelog: body.changelog ?? null,
     });
   });
-  app.get("/workflows/:id/versions/:version", async (request) => {
-    const { id, version } = z
-      .object({ id: idSchema, version: z.coerce.number().int().positive() })
-      .parse(request.params);
-    const userId = String(request.headers["x-user-id"]);
-    const found = await repository.version(userId, id, version);
+  app.get("/workflows/:id/versions/:version", { config: { permission: "workflows:read" } }, async (request) => {
+    const { id, version } = versionIds.parse(request.params);
+    const found = await repository.version(request.tenant, id, version);
     if (!found) throw notFound("Workflow version");
     return found;
   });
-  app.post(
-    "/workflows/:id/versions/:version/activate",
-    async (request, reply) => {
-      const { id, version } = z
-        .object({ id: idSchema, version: z.coerce.number().int().positive() })
-        .parse(request.params);
-      const userId = String(request.headers["x-user-id"]);
-      if (!(await repository.findOwner(id))) throw notFound("Workflow");
-      if ((await repository.findOwner(id)) !== userId) throw forbidden();
-      if (!(await repository.activateVersion(userId, id, version)))
-        throw notFound("Workflow version");
-      return reply.send(await repository.find(userId, id));
-    },
-  );
+  app.post("/workflows/:id/versions/:version/activate", { config: { permission: "workflows:write" } }, async (request) => {
+    const { id, version } = versionIds.parse(request.params);
+    if (!(await repository.activateVersion(request.tenant, id, version)))
+      throw notFound("Workflow version");
+    return repository.find(request.tenant, id);
+  });
 
-  app.get("/internal/workflows/:id", async (request, reply) => {
-    const { id } = z.object({ id: idSchema }).parse(request.params);
-    const workflow = await repository.findOwner(id);
-    if (!workflow) return reply.code(404).send({ error: { code: "NOT_FOUND", message: "Workflow not found." } });
-    const row = await repository.find(String(workflow), id);
-    if (!row) return reply.code(404).send({ error: { code: "NOT_FOUND", message: "Workflow not found." } });
-    return { id, userId: workflow, name: row.name, graph: row.graph, settings: row.settings };
+  // For execution and the worker. POST, so that fetching a user-supplied URL can't reach it.
+  app.post("/internal/workflows/:id/lookup", async (request) => {
+    const { id } = ids.parse(request.params);
+    const workflow = await repository.find(scopeSchema.parse(request.body), id);
+    if (!workflow) throw notFound("Workflow");
+    const { name, graph, settings } = workflow;
+    return { id, name, graph, settings };
   });
 }

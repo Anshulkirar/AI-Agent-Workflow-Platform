@@ -25,5 +25,6 @@ export const config = {
     "/analytics/:path*",
     "/settings/:path*",
     "/help/:path*",
+    "/platform/:path*",
   ],
 };

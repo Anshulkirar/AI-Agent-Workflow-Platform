@@ -9,22 +9,20 @@ import { buttonVariants } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/Dialog";
 import { Field, Select, inputClass } from "@/components/ui/Field";
 import { defaultSettings } from "@/lib/agents/catalog";
+import { slugify } from "@/lib/create-store";
 import { downloadFile } from "@/lib/download";
-import { plansById } from "@/lib/settings/plans";
-import { STORAGE_PREFIX, audit, useBilling, useWorkspaceSettings, workspaceStore } from "@/lib/settings/store";
+import { useOrganization } from "@/lib/organizations/context";
+import { useCurrentPlan } from "@/lib/use-current-plan";
+import { STORAGE_PREFIX, audit, useWorkspaceSettings, workspaceStore } from "@/lib/settings/store";
 import type { WorkspaceSettings } from "@/lib/settings/types";
 import { toast } from "@/lib/toast";
 import { THEME_STORAGE_KEY } from "@/components/theme/theme-script";
-import { DemoNote, SaveBar, Section, SettingsHeader, useDraft } from "./SettingsKit";
+import { SaveBar, Section, SettingsHeader, useDraft } from "./SettingsKit";
 
-const SLUG = /^[a-z0-9](?:[a-z0-9-]{1,30}[a-z0-9])$/;
 const retentionOptions = [7, 30, 90, 365];
 
 function validate(workspace: WorkspaceSettings) {
-  const errors: Partial<Record<string, string>> = {};
-  if (workspace.name.trim().length < 2) errors.name = "Name your workspace (2+ characters).";
-  if (!SLUG.test(workspace.slug)) errors.slug = "Use 3–32 lowercase letters, numbers or dashes (not at the ends).";
-  return { ...errors, ...validateStep("model", { ...emptyDraft, settings: workspace.modelDefaults }) };
+  return validateStep("model", { ...emptyDraft, settings: workspace.modelDefaults });
 }
 
 /** Keys owned by AgentFlow in this browser, minus the theme preference. */
@@ -33,9 +31,12 @@ function dataKeys() {
 }
 
 export function WorkspaceSettingsPage() {
+  const { workspace: current } = useOrganization();
   const workspace = useWorkspaceSettings();
-  const billing = useBilling();
-  const plan = plansById[billing.planId];
+  const plan = useCurrentPlan();
+  // Unknown until loaded: nothing is disabled on a guess. -1 is unlimited.
+  const stored = plan?.entitlements.history_days;
+  const historyDays = stored === undefined || stored < 0 ? Infinity : stored;
   const { draft, patch, dirty, reset } = useDraft(workspace);
   const [submitted, setSubmitted] = useState(false);
   const [resetOpen, setResetOpen] = useState(false);
@@ -50,8 +51,8 @@ export function WorkspaceSettingsPage() {
       return;
     }
     const modelChanged = JSON.stringify(draft.modelDefaults) !== JSON.stringify(workspace.modelDefaults);
-    workspaceStore.write({ ...draft, name: draft.name.trim() });
-    audit("workspace", modelChanged ? "Changed default model settings" : "Updated workspace settings", draft.name.trim());
+    workspaceStore.write(draft);
+    audit("workspace", modelChanged ? "Changed default model settings" : "Updated workspace settings", current.name);
     setSubmitted(false);
     toast({ title: "Workspace saved", description: modelChanged ? "New agents and workflows will start with these model settings." : undefined });
   };
@@ -66,10 +67,10 @@ export function WorkspaceSettingsPage() {
         }
       }),
     );
-    const name = `${workspace.slug}-workspace-export.json`;
+    const name = `${slugify(current.name)}-workspace-export.json`;
     downloadFile(
       name,
-      JSON.stringify({ exportedAt: new Date().toISOString(), workspace: workspace.name, note: "Data stored by the AgentFlow demo in this browser.", data }, null, 2),
+      JSON.stringify({ exportedAt: new Date().toISOString(), workspace: current.name, note: "Data stored by the AgentFlow demo in this browser.", data }, null, 2),
       "application/json",
     );
     audit("workspace", "Exported workspace data");
@@ -86,7 +87,18 @@ export function WorkspaceSettingsPage() {
 
   return (
     <>
-      <SettingsHeader title="Workspace" description="General settings and defaults shared by everyone in the workspace." />
+      <SettingsHeader
+        title={current.name}
+        description={
+          <>
+            Defaults for this workspace, saved in this browser. Rename or archive it under{" "}
+            <Link href="/settings/organization" className="font-semibold text-primary hover:underline">
+              Organization
+            </Link>
+            .
+          </>
+        }
+      />
 
       <Section title="General">
         <form
@@ -97,36 +109,13 @@ export function WorkspaceSettingsPage() {
           }}
           className="grid gap-5 md:grid-cols-2"
         >
-          <Field label="Workspace name" htmlFor="ws-name" error={shown.name}>
-            <input
-              id="ws-name"
-              value={draft.name}
-              onChange={(event) => patch({ name: event.target.value })}
-              aria-invalid={shown.name ? true : undefined}
-              aria-describedby={shown.name ? "ws-name-error" : undefined}
-              className={inputClass}
-            />
-          </Field>
-          <Field label="Workspace URL" htmlFor="ws-slug" error={shown.slug} hint="Used in invite links and webhook URLs.">
-            <div className="flex">
-              <span className="flex items-center rounded-l-xl border border-r-0 border-input bg-muted px-3 text-sm text-muted-foreground">agentflow.example/</span>
-              <input
-                id="ws-slug"
-                value={draft.slug}
-                onChange={(event) => patch({ slug: event.target.value.toLowerCase().replace(/\s+/g, "-") })}
-                aria-invalid={shown.slug ? true : undefined}
-                aria-describedby={shown.slug ? "ws-slug-error" : undefined}
-                className={`${inputClass} rounded-l-none`}
-              />
-            </div>
-          </Field>
           <Field
             label="Run history retention"
             htmlFor="ws-retention"
             hint={
               <>
-                Your {plan.name} plan keeps up to {plan.limits.historyDays} days.{" "}
-                {plan.limits.historyDays < 365 && (
+                {plan && `Your ${plan.planName} plan keeps up to ${historyDays === Infinity ? "unlimited" : historyDays} days.`}{" "}
+                {historyDays < 365 && (
                   <Link href="/settings/billing" className="font-semibold text-primary hover:underline">
                     Compare plans
                   </Link>
@@ -136,8 +125,8 @@ export function WorkspaceSettingsPage() {
           >
             <Select id="ws-retention" value={draft.retentionDays} onChange={(event) => patch({ retentionDays: Number(event.target.value) })}>
               {retentionOptions.map((days) => (
-                <option key={days} value={days} disabled={days > plan.limits.historyDays}>
-                  {days} days{days > plan.limits.historyDays ? " — upgrade required" : ""}
+                <option key={days} value={days} disabled={days > historyDays}>
+                  {days} days{days > historyDays ? " — upgrade required" : ""}
                 </option>
               ))}
             </Select>
@@ -214,8 +203,6 @@ export function WorkspaceSettingsPage() {
         </p>
       </Section>
 
-      <DemoNote>Deleting or transferring a workspace requires the AgentFlow backend, so it isn&apos;t available in this demo.</DemoNote>
-
       <Dialog
         open={resetOpen}
         onOpenChange={setResetOpen}
@@ -228,7 +215,7 @@ export function WorkspaceSettingsPage() {
             </button>
             <button
               type="button"
-              disabled={confirmText !== workspace.slug}
+              disabled={confirmText !== current.name}
               onClick={resetData}
               className={buttonVariants({ className: "bg-danger shadow-danger/25 hover:bg-danger/90" })}
             >
@@ -237,7 +224,7 @@ export function WorkspaceSettingsPage() {
           </>
         }
       >
-        <Field label={`Type “${workspace.slug}” to confirm`} htmlFor="reset-confirm">
+        <Field label={`Type “${current.name}” to confirm`} htmlFor="reset-confirm">
           <input id="reset-confirm" value={confirmText} onChange={(event) => setConfirmText(event.target.value)} autoComplete="off" className={inputClass} />
         </Field>
       </Dialog>

@@ -15,8 +15,12 @@
   },
   "dependencies": {
     "@agentflow/db": "*",
+    "@agentflow/observability": "*",
+    "@agentflow/safe-fetch": "*",
+    "@agentflow/tenancy": "*",
     "@agentflow/types": "*",
     "fastify": "^5.12.7",
+    "libpg-query": "^18.3.0",
     "node-pg-migrate": "^9.0.0",
     "zod": "^4.6.7"
   },

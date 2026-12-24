@@ -1,7 +1,9 @@
+import { createLogger, flushErrors, initErrorReporting, reportError } from "@agentflow/observability";
 import { Redis } from "ioredis";
 import { buildApp } from "./app.js";
 import { loadConfig } from "./config.js";
 
+initErrorReporting("api", createLogger("api"));
 const config = loadConfig();
 
 // Fail fast instead of queueing: with `skipOnError` the rate limiter then lets requests through.
@@ -21,8 +23,13 @@ if (!redis)
 
 try {
   await app.listen({ host: config.HOST, port: config.PORT });
+  if (config.METRICS_TOKEN)
+    await app.metricsServer.listen({ host: config.METRICS_HOST, port: config.METRICS_PORT });
+  else app.log.warn("METRICS_TOKEN not set; metrics are not served");
 } catch (error) {
   app.log.error(error, "failed to start");
+  reportError(error);
+  await flushErrors();
   process.exit(1);
 }
 

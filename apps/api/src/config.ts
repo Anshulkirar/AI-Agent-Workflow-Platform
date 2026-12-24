@@ -6,9 +6,19 @@ const envSchema = z.object({
     .default("development"),
   HOST: z.string().min(1).default("0.0.0.0"),
   PORT: z.coerce.number().int().min(1).max(65_535).default(4000),
+  INTERNAL_API_TOKEN: z.string().min(32, "INTERNAL_API_TOKEN must contain at least 32 characters"),
   LOG_LEVEL: z
     .enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"])
     .default("info"),
+
+  // --- Metrics (served on their own port, never the public one) ---
+  // Unset or empty: the metrics server is not started.
+  METRICS_TOKEN: z
+    .union([z.literal(""), z.string().min(32, "METRICS_TOKEN must contain at least 32 characters")])
+    .optional()
+    .transform((value) => value || undefined),
+  METRICS_HOST: z.string().min(1).default("127.0.0.1"),
+  METRICS_PORT: z.coerce.number().int().min(1).max(65_535).default(9464),
 
   // --- Upstream services (one URL per service in src/services.ts) ---
   AUTH_SERVICE_URL: z.url().default("http://127.0.0.1:4001"),

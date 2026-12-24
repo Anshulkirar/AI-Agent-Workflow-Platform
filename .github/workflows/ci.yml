@@ -1,0 +1,123 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# The workflow only reads the code. It uses no repository secrets, so none can reach a log.
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request cancels the run it replaces.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: 22
+  TURBO_TELEMETRY_DISABLED: 1
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+
+  typecheck:
+    name: Typecheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      # Turbo keys each result on its inputs, so an older cache is safe to restore.
+      - uses: actions/cache@v6
+        with:
+          path: .turbo
+          key: turbo-${{ runner.os }}-${{ github.sha }}
+          restore-keys: turbo-${{ runner.os }}-
+      - run: npm run typecheck
+
+  test:
+    name: Test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # Throwaway databases that exist only for this job. These passwords are not secrets.
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_PASSWORD: ci-only-password
+        ports:
+          - 5432:5432
+        # -h makes the check wait for the real server, not the temporary one used during first start.
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      AUTH_TEST_DATABASE_URL: postgres://auth_service:ci-only-password@127.0.0.1:5432/agentflow_auth_test
+      WORKFLOW_TEST_DATABASE_URL: postgres://workflow_service:ci-only-password@127.0.0.1:5432/agentflow_workflow_test
+      AGENT_TEST_DATABASE_URL: postgres://agent_service:ci-only-password@127.0.0.1:5432/agentflow_agent_test
+      TOOLS_TEST_DATABASE_URL: postgres://tools_service:ci-only-password@127.0.0.1:5432/agentflow_tools_test
+      KNOWLEDGE_TEST_DATABASE_URL: postgres://knowledge_service:ci-only-password@127.0.0.1:5432/agentflow_knowledge_test
+      EXECUTION_TEST_DATABASE_URL: postgres://execution_service:ci-only-password@127.0.0.1:5432/agentflow_execution_test
+      REDIS_URL: redis://127.0.0.1:6379
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      # The same scripts Docker Compose runs, so CI has the same roles and databases.
+      - name: Create test roles and databases
+        env:
+          PGHOST: 127.0.0.1
+          PGUSER: postgres
+          PGPASSWORD: ci-only-password
+          AUTH_DB_PASSWORD: ci-only-password
+          WORKFLOW_DB_PASSWORD: ci-only-password
+          AGENT_DB_PASSWORD: ci-only-password
+          EXECUTION_DB_PASSWORD: ci-only-password
+          TOOLS_DB_PASSWORD: ci-only-password
+          KNOWLEDGE_DB_PASSWORD: ci-only-password
+        run: |
+          for script in docker/postgres/init/*.sql; do
+            psql --set ON_ERROR_STOP=1 --quiet --file "$script"
+          done
+      - uses: actions/cache@v6
+        with:
+          path: .turbo
+          key: turbo-${{ runner.os }}-test-${{ github.sha }}
+          restore-keys: turbo-${{ runner.os }}-
+      - run: npm test

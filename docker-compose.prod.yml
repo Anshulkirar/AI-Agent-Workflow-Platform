@@ -1,0 +1,111 @@
+# Production overrides: HTTPS through Caddy, and no other published ports. See DEPLOYMENT.md.
+# Run with: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+# Needs Docker Compose 2.24.4 or newer (for `!reset`).
+
+x-public-url: &public-url https://${DOMAIN:?DOMAIN is required, e.g. app.example.com}
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:?DOMAIN is required, e.g. app.example.com}
+      ACME_EMAIL: ${ACME_EMAIL:?ACME_EMAIL is required (certificate expiry notices)}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp" # HTTP/3
+    volumes:
+      - ./docker/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      # Certificates and the ACME account. Losing this volume can hit certificate rate limits.
+      - caddy-data:/data
+      - caddy-config:/config
+    # Only the network that holds web and api: Caddy cannot reach databases or internal services.
+    networks: [frontend]
+    depends_on:
+      web:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+
+  postgres:
+    ports: !reset []
+
+  redis:
+    ports: !reset []
+
+  api:
+    ports: !reset []
+    environment:
+      WEB_ORIGINS: *public-url
+      # Caddy and web reach the gateway from private addresses; only they may set X-Forwarded-For.
+      TRUST_PROXY: loopback,uniquelocal
+
+  web:
+    ports: !reset []
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/login').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  auth:
+    environment:
+      # Not overridable here: the session cookie must never travel over plain HTTP.
+      COOKIE_SECURE: "true"
+      APP_URL: *public-url
+      STRIPE_SUCCESS_URL: https://${DOMAIN}/settings/billing?payment=success
+      STRIPE_CANCEL_URL: https://${DOMAIN}/settings/billing?payment=cancelled
+
+  worker:
+    environment:
+      APP_URL: *public-url
+
+  # One-shot: the read-only role the backup job logs in with.
+  backup-role:
+    image: pgvector/pgvector:pg17
+    restart: "no"
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      BACKUP_DB_PASSWORD: ${BACKUP_DB_PASSWORD:?BACKUP_DB_PASSWORD is required}
+    command: ["psql", "-h", "postgres", "-U", "${POSTGRES_USER:-agentflow}", "-d", "${POSTGRES_DB:-agentflow}", "-v", "ON_ERROR_STOP=1", "-f", "/role.sql"]
+    volumes:
+      - ./docker/backup/role.sql:/role.sql:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Daily encrypted dumps of all six databases, written to a folder on the host. See BACKUPS.md.
+  backup:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    entrypoint: ["bash", "/scripts/entrypoint.sh"]
+    command: ["loop"]
+    environment:
+      PGHOST: postgres
+      PGUSER: agentflow_backup
+      PGPASSWORD: ${BACKUP_DB_PASSWORD:?BACKUP_DB_PASSWORD is required}
+      BACKUP_ENCRYPTION_KEY: ${BACKUP_ENCRYPTION_KEY:?BACKUP_ENCRYPTION_KEY is required}
+      BACKUP_HOUR_UTC: ${BACKUP_HOUR_UTC:-2}
+      BACKUP_KEEP_DAILY: ${BACKUP_KEEP_DAILY:-7}
+      BACKUP_KEEP_WEEKLY: ${BACKUP_KEEP_WEEKLY:-4}
+      BACKUP_KEEP_MONTHLY: ${BACKUP_KEEP_MONTHLY:-6}
+    volumes:
+      - ./docker/backup:/scripts:ro
+      - ${BACKUP_DIR:-./backups}:/backups
+    # Compression and encryption may not starve the application of CPU or memory.
+    cpus: 0.5
+    mem_limit: 512m
+    depends_on:
+      backup-role:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "bash", "/scripts/backup.sh", "check"]
+      interval: 5m
+      timeout: 10s
+      retries: 1
+      start_period: 10m
+
+volumes:
+  caddy-data:
+  caddy-config:

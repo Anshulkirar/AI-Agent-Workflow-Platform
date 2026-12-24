@@ -29,6 +29,35 @@ export function serviceRoutes(config: Config): ServiceRoute[] {
       rewritePrefix: "/auth",
       access: "public",
     },
+    // Same upstream as auth, which owns organizations and reads the session cookie itself.
+    {
+      name: "organizations",
+      prefix: "/v1/organizations",
+      upstream: config.AUTH_SERVICE_URL,
+      rewritePrefix: "/organizations",
+      access: "public",
+    },
+    {
+      name: "invitations",
+      prefix: "/v1/invitations",
+      upstream: config.AUTH_SERVICE_URL,
+      rewritePrefix: "/invitations",
+      access: "public",
+    },
+    {
+      name: "subscriptions",
+      prefix: "/v1/subscriptions",
+      upstream: config.AUTH_SERVICE_URL,
+      rewritePrefix: "/subscriptions",
+      access: "public",
+    },
+    {
+      name: "platform",
+      prefix: "/v1/platform",
+      upstream: config.AUTH_SERVICE_URL,
+      rewritePrefix: "/platform",
+      access: "public",
+    },
     {
       name: "workflow",
       prefix: "/v1/workflows",

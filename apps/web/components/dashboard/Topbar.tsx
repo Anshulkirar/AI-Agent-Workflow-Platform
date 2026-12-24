@@ -19,8 +19,8 @@ import { cn } from "@/lib/cn";
 import { UserAvatar } from "@/components/settings/SettingsKit";
 import { authClient } from "@/lib/auth/client";
 import { useCurrentUser } from "@/lib/auth/current-user";
-import { plansById } from "@/lib/settings/plans";
-import { useBilling, useProfile } from "@/lib/settings/store";
+import { useCurrentPlan } from "@/lib/use-current-plan";
+import { useProfile } from "@/lib/settings/store";
 
 const pageNames: Record<string, string> = {
   dashboard: "Dashboard",
@@ -50,8 +50,8 @@ export default function Topbar({ menuExpanded = false, onMenuClick }: TopbarProp
   const user = useCurrentUser();
   const profile = useProfile();
   const [signingOut, setSigningOut] = useState(false);
-  const billing = useBilling();
-  const planLabel = `${plansById[billing.planId].name} ${billing.status === "trialing" ? "trial" : "plan"}`;
+  const plan = useCurrentPlan();
+  const planLabel = plan ? `${plan.planName} ${plan.status === "trialing" ? "trial" : "plan"}` : "Plan";
   const menuRef = useRef<HTMLDivElement>(null);
 
   const signOut = async () => {

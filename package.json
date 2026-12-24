@@ -12,7 +12,7 @@
   "scripts": {
     "build": "turbo run build",
     "dev": "turbo run dev",
-    "lint": "turbo run lint",
+    "lint": "eslint .",
     "format": "prettier --write apps/agent apps/api/src apps/workflow/src apps/execution apps/tools apps/knowledge apps/worker/src packages/types/src",
     "typecheck": "turbo run typecheck",
     "test": "turbo run test",
@@ -21,8 +21,14 @@
     "docker:down": "docker compose down"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.0",
+    "@next/eslint-plugin-next": "^16.5.3",
+    "eslint": "^10.17.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "globals": "^17.15.1",
     "prettier": "^3.9.10",
     "turbo": "^2.5.0",
-    "typescript": "^5.9.0"
+    "typescript": "^5.9.0",
+    "typescript-eslint": "^8.77.0"
   }
 }

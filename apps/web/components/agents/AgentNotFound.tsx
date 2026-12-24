@@ -1,6 +1,9 @@
+"use client";
+
 import Link from "next/link";
 import { ArrowLeft, Bot } from "lucide-react";
 import { buttonVariants } from "@/components/ui/button";
+import { reloadAgents } from "@/lib/agents/store";
 
 export function AgentNotFound() {
   return (
@@ -16,6 +19,18 @@ export function AgentNotFound() {
         <ArrowLeft size={16} />
         Back to agents
       </Link>
+    </div>
+  );
+}
+
+export function AgentLoadError({ message }: { message: string | null }) {
+  return (
+    <div role="alert" className="flex flex-col items-center rounded-2xl border border-dashed border-border px-6 py-20 text-center">
+      <h1 className="text-lg font-semibold">Could not load this agent</h1>
+      <p className="mt-1 max-w-sm text-sm text-muted-foreground">{message}</p>
+      <button type="button" onClick={() => void reloadAgents()} className={buttonVariants({ variant: "secondary", className: "mt-6" })}>
+        Try again
+      </button>
     </div>
   );
 }

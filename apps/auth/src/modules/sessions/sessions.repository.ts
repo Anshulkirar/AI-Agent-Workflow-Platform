@@ -23,7 +23,7 @@ export async function findActiveSession(db: Queryable, tokenHash: Buffer): Promi
     `SELECT s.id AS session_id, s.expires_at, u.id, u.email, u.name, u.role, u.created_at
      FROM sessions s
      JOIN users u ON u.id = s.user_id
-     WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now()`,
+     WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now() AND u.suspended_at IS NULL`,
     [tokenHash],
   );
   return rows[0] ?? null;

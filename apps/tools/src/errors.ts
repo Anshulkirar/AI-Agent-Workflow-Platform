@@ -13,16 +13,8 @@ export class AppError extends Error {
     this.name = "AppError";
   }
 }
-export const unauthenticated = () =>
-  new AppError(
-    401,
-    "UNAUTHENTICATED",
-    "A valid authenticated user identity is required.",
-  );
 export const notFound = (resource = "Resource") =>
   new AppError(404, "NOT_FOUND", `${resource} not found.`);
-export const forbidden = () =>
-  new AppError(403, "FORBIDDEN", "You do not own this tool.");
 export const conflict = (message: string) =>
   new AppError(409, "CONFLICT", message);
 
@@ -51,6 +43,9 @@ export function registerErrorHandling(app: FastifyInstance) {
             })),
           ),
         );
+      // Postgres unique violation: tool names are unique within a workspace.
+      if ((error as { code?: string }).code === "23505")
+        return reply.code(409).send(body("CONFLICT", "A tool with this name already exists."));
       const status = error.statusCode ?? 500;
       if (status === 413)
         return reply

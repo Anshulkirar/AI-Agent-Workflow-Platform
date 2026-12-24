@@ -19,6 +19,8 @@ export const createRunSchema = z.object({
   rerunOf: z.uuid().optional(),
 });
 
+export const idempotencyKeySchema = z.string().min(1).max(200).optional();
+
 export const logSchema = z.object({
   level: z.enum(["debug", "info", "success", "warn", "error"]),
   message: z.string().trim().min(1).max(4000),

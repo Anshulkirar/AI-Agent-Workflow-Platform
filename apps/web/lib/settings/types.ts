@@ -18,20 +18,6 @@ export type WorkspaceSettings = {
   retentionDays: number;
 };
 
-export type Role = "owner" | "admin" | "member" | "viewer";
-
-export type Member = {
-  id: string;
-  name: string;
-  email: string;
-  role: Role;
-  status: "active" | "invited";
-  avatarColor: AvatarColor;
-  invitedAt: string;
-  joinedAt: string | null;
-  lastActiveAt: string | null;
-};
-
 export type ApiScope = "agents:run" | "agents:write" | "workflows:run" | "runs:read" | "knowledge:write";
 
 /** Only the prefix and last 4 characters are kept — the full secret is shown once. */
@@ -70,11 +56,6 @@ export type NotificationPrefs = {
 };
 
 export type SecuritySettings = {
-  twoFactorEnabled: boolean;
-  twoFactorEnabledAt: string | null;
-  /** Demo only: kept locally so codes can be verified in the browser. */
-  twoFactorSecret: string | null;
-  recoveryCodesRemaining: number;
   passwordChangedAt: string;
   requireTwoFactor: boolean;
   sessionTimeoutHours: number;
@@ -101,15 +82,3 @@ export type AuditEvent = {
   target?: string;
 };
 
-export type PlanId = "free" | "pro" | "enterprise";
-
-export type Billing = {
-  planId: PlanId;
-  status: "trialing" | "active";
-  interval: "monthly" | "yearly";
-  trialEndsAt: string | null;
-  billingEmail: string;
-  company: string;
-  address: string;
-  taxId: string;
-};

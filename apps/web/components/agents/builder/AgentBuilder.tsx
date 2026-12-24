@@ -3,19 +3,21 @@
 import { useMemo, useState } from "react";
 import { ReactFlowProvider } from "@xyflow/react";
 import { useHydrated } from "@/components/ui/use-hydrated";
-import { agentNodeTemplates } from "@/lib/agents/catalog";
-import { agentStore, useAgent, useAgents } from "@/lib/agents/store";
+import { agentNodeTemplates, toolsById } from "@/lib/agents/catalog";
+import { agentStore, useAgentList, useAgents } from "@/lib/agents/store";
 import type { Agent } from "@/lib/agents/types";
 import { createDefaultWorkflow } from "@/lib/agents/workflow";
-import { AgentNotFound, AgentPageSkeleton } from "../AgentNotFound";
+import { AgentLoadError, AgentNotFound, AgentPageSkeleton } from "../AgentNotFound";
 import { AgentAvatar, AgentStatusBadge } from "../AgentVisuals";
 import { WorkflowBuilder } from "./WorkflowBuilder";
 
 export function AgentBuilderPage({ id }: { id: string }) {
   const hydrated = useHydrated();
-  const agent = useAgent(id);
+  const { items, status, error } = useAgentList();
+  const agent = items.find((item) => item.id === id);
 
-  if (!hydrated) return <AgentPageSkeleton />;
+  if (!hydrated || (!agent && status === "loading")) return <AgentPageSkeleton />;
+  if (!agent && status === "error") return <AgentLoadError message={error} />;
   if (!agent) return <AgentNotFound />;
 
   return (
@@ -61,10 +63,14 @@ function AgentBuilder({ agent }: { agent: Agent }) {
       runSource={{ type: "agent", id: agent.id, name: agent.name }}
       extraTemplates={subAgents}
       onSave={(graph, settings) => {
+        // Connected tools are chosen in the Tools step, not on the canvas: keep them.
         const tools = [
-          ...new Set(graph.nodes.flatMap((node) => (node.data.kind === "tool" && node.data.toolId ? [node.data.toolId] : []))),
+          ...new Set([
+            ...agent.tools.filter((id) => !toolsById.has(id)),
+            ...graph.nodes.flatMap((node) => (node.data.kind === "tool" && node.data.toolId ? [node.data.toolId] : [])),
+          ]),
         ];
-        agentStore.update(agent.id, { workflow: graph, settings, tools });
+        return agentStore.update(agent.id, { workflow: graph, settings, tools });
       }}
       onRunComplete={(run) => agentStore.recordRun(agent.id, run.status === "success")}
     />

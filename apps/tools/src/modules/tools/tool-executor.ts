@@ -1,5 +1,6 @@
-import { createPool } from "@agentflow/db";
+import { isPublicAddress } from "@agentflow/safe-fetch";
 import { lookup } from "node:dns/promises";
+import { executePostgres } from "./postgres-executor.js";
 
 type ToolForExecution = {
   definitionKey: string;
@@ -24,11 +25,24 @@ async function withRetries<T>(attempts: number, operation: () => Promise<T>) {
   throw lastError;
 }
 
+/** Headers arrive as an object, or as the JSON text typed into the connection form. */
+export function headerMap(value: unknown): Record<string, string> {
+  let parsed = value;
+  if (typeof value === "string" && value.trim()) {
+    try {
+      parsed = JSON.parse(value);
+    } catch {
+      throw new Error("Headers must be a JSON object.");
+    }
+  }
+  return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, string>) : {};
+}
+
 async function executeHttp(tool: ToolForExecution, credentials: Record<string, unknown> | null, input: unknown) {
   const url = String(tool.config.url ?? "");
   if (!url) throw new Error("HTTP tool is missing a URL.");
   const method = String(tool.config.method ?? "GET").toUpperCase();
-  const baseHeaders = { ...(tool.config.headers as Record<string, string> | undefined) };
+  const baseHeaders = { ...headerMap(tool.config.headers), ...headerMap(credentials?.headers) };
   const apiKey = credentials?.apiKey;
   const timeoutMs = numberConfig(tool.config.timeoutMs, 10_000, 100, 120_000);
   const retries = numberConfig(tool.config.retries, 1, 1, 5);
@@ -77,36 +91,9 @@ async function validateOutboundUrl(url: URL) {
     throw new Error("HTTP tools only allow public HTTPS URLs.");
   }
   const addresses = await lookup(url.hostname, { all: true, verbatim: true });
-  if (!addresses.length || addresses.some(({ address }) => isPrivateOrReservedAddress(address))) {
+  if (!addresses.length || addresses.some(({ address }) => !isPublicAddress(address))) {
     throw new Error("HTTP tool URL resolves to a private or reserved address.");
   }
-}
-
-function isPrivateOrReservedAddress(address: string) {
-  if (address.startsWith("::ffff:")) address = address.slice(7);
-  if (address.includes(":")) {
-    const normalized = address.toLowerCase();
-    return normalized === "::" ||
-      normalized === "::1" ||
-      normalized.startsWith("fc") ||
-      normalized.startsWith("fd") ||
-      normalized.startsWith("fe8") ||
-      normalized.startsWith("fe9") ||
-      normalized.startsWith("fea") ||
-      normalized.startsWith("feb") ||
-      normalized.startsWith("ff");
-  }
-  const parts = address.split(".").map(Number);
-  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return true;
-  const [a, b] = parts as [number, number, number, number];
-  return a === 0 || a === 10 || a === 127 ||
-    (a === 100 && b >= 64 && b <= 127) ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 0) ||
-    (a === 192 && b === 168) ||
-    (a === 198 && (b === 18 || b === 19)) ||
-    a >= 224;
 }
 
 async function executeWebSearch(tool: ToolForExecution, credentials: Record<string, unknown> | null, input: unknown) {
@@ -154,29 +141,14 @@ async function executeWebSearch(tool: ToolForExecution, credentials: Record<stri
   return body;
 }
 
-async function executePostgres(tool: ToolForExecution, credentials: Record<string, unknown> | null, input: unknown) {
-  const connectionString = typeof credentials?.connectionString === "string" ? credentials.connectionString : "";
-  if (!connectionString) throw new Error("PostgreSQL connection string is missing.");
-  const query = typeof input === "string"
-    ? input
-    : String((input as Record<string, unknown> | undefined)?.query ?? tool.config.query ?? "");
-  if (!query) throw new Error("SQL query is required.");
-  const pool = createPool(connectionString);
-  try {
-    const result = await pool.query(query);
-    return { rows: result.rows, rowCount: result.rowCount };
-  } finally {
-    await pool.end();
-  }
-}
-
 export async function executeTool(
   tool: ToolForExecution,
   credentials: Record<string, unknown> | null,
   input: unknown,
+  { byModel = false, platformDatabaseUrl }: { byModel?: boolean; platformDatabaseUrl?: string } = {},
 ) {
-  if (tool.definitionKey === "http") return executeHttp(tool, credentials, input);
+  if (tool.definitionKey === "http" || tool.definitionKey === "custom") return executeHttp(tool, credentials, input);
   if (tool.definitionKey === "web_search") return executeWebSearch(tool, credentials, input);
-  if (tool.definitionKey === "postgres") return executePostgres(tool, credentials, input);
+  if (tool.definitionKey === "postgres") return executePostgres(tool.config, credentials, input, { byModel, platformDatabaseUrl });
   throw new Error(`Tool definition '${tool.definitionKey}' does not support execution.`);
 }

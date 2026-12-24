@@ -1,48 +1,65 @@
 import { useEffect } from "react";
-import { createCollectionStore, makeId } from "@/lib/create-store";
-import { knowledgeApi } from "./api";
+import { createRemoteList } from "@/lib/agents/remote-list";
+import { knowledgeApi, type Metadata } from "./api";
 import type { KnowledgeDoc } from "./types";
 
-const collection = createCollectionStore<KnowledgeDoc>({ key: "agentflow-knowledge-v1", seed: [], limit: 300 });
+const POLL_MS = 2000;
 
-export function useKnowledgeDocs() {
-  const items = collection.useAll();
-  useEffect(() => {
-    void knowledgeApi.list().then(collection.write).catch(() => {});
-  }, []);
-  return items;
+// Earlier versions kept simulated sources in the browser.
+if (typeof window !== "undefined") {
+  try {
+    Object.keys(window.localStorage)
+      .filter((key) => key.startsWith("agentflow-knowledge-v1"))
+      .forEach((key) => window.localStorage.removeItem(key));
+  } catch {}
 }
 
-const now = () => new Date().toISOString();
+const docs = createRemoteList(knowledgeApi.list);
 
-export type NewDoc = Omit<KnowledgeDoc, "id" | "createdAt" | "updatedAt" | "processedAt" | "status" | "progress" | "attempts" | "chunks" | "tokens">;
+export const isProcessing = (doc: KnowledgeDoc) => doc.status === "queued" || doc.status === "processing";
+
+/** The list with its loading and error state, re-fetched while anything is still being processed. */
+export function useKnowledgeList() {
+  const list = docs.useList();
+  const busy = list.items.some(isProcessing);
+  useEffect(() => {
+    if (!busy) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void docs.load();
+    }, POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [busy]);
+  return list;
+}
+
+export const reloadKnowledge = docs.load;
+
+export function useKnowledgeDocs() {
+  return useKnowledgeList().items;
+}
+
+/** Adds a source the server just accepted, unless the workspace changed while it was in flight. */
+function added(doc: KnowledgeDoc, workspace: string | undefined) {
+  if (workspace === docs.workspace()) docs.change((items) => [doc, ...items.filter((item) => item.id !== doc.id)]);
+  return doc;
+}
 
 export const knowledgeStore = {
-  get: (id: string) => collection.read().find((doc) => doc.id === id),
-  all: () => collection.read(),
-
-  add(input: NewDoc): KnowledgeDoc {
-    const timestamp = now();
-    const doc: KnowledgeDoc = {
-      ...input,
-      id: `doc-${makeId(input.name)}`,
-      status: "queued",
-      progress: 0,
-      attempts: 0,
-      chunks: 0,
-      tokens: 0,
-      createdAt: timestamp,
-      updatedAt: timestamp,
-      processedAt: null,
-    };
-    collection.write([doc, ...collection.read()]);
-    return doc;
+  async upload(file: File, metadata: Metadata, onProgress: (percent: number) => void) {
+    const workspace = docs.workspace();
+    return added(await knowledgeApi.upload(file, metadata, onProgress), workspace);
   },
-
-  update(id: string, patch: Partial<Omit<KnowledgeDoc, "id">> | ((doc: KnowledgeDoc) => Partial<KnowledgeDoc>)) {
-    collection.update(id, (doc) => ({ ...(typeof patch === "function" ? patch(doc) : patch), updatedAt: now() }));
+  async create(source: Record<string, unknown>) {
+    const workspace = docs.workspace();
+    return added(await knowledgeApi.create(source), workspace);
   },
-
-  remove: (id: string) => collection.remove(id),
-  restore: collection.restore,
+  /** Processes a source again (retry after a failure, or re-fetch a website). */
+  async retry(id: string) {
+    const doc = await knowledgeApi.retry(id);
+    docs.change((items) => items.map((item) => (item.id === id ? doc : item)));
+  },
+  async remove(id: string) {
+    await knowledgeApi.remove(id);
+    docs.change((items) => items.filter((item) => item.id !== id));
+  },
 };

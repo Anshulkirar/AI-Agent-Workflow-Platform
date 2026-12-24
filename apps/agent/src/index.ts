@@ -1,6 +1,8 @@
+import { createLogger, flushErrors, initErrorReporting, reportError } from "@agentflow/observability";
 import { createPool } from "@agentflow/db";
 import { buildApp } from "./app.js";
 import { loadConfig } from "./config.js";
+initErrorReporting("agent", createLogger("agent"));
 const config = loadConfig();
 let app: ReturnType<typeof buildApp>;
 const db = createPool(config.AGENT_DATABASE_URL, {
@@ -11,6 +13,8 @@ try {
   await app.listen({ host: config.HOST, port: config.PORT });
 } catch (error) {
   app.log.error(error, "failed to start");
+  reportError(error);
+  await flushErrors();
   process.exit(1);
 }
 for (const signal of ["SIGINT", "SIGTERM"] as const) {

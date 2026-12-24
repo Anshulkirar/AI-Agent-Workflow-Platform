@@ -15,6 +15,10 @@
   },
   "dependencies": {
     "@agentflow/db": "*",
+    "@agentflow/embeddings": "*",
+    "@agentflow/observability": "*",
+    "@agentflow/storage": "*",
+    "@agentflow/tenancy": "*",
     "@agentflow/types": "*",
     "@fastify/multipart": "^9.0.0",
     "fastify": "^5.12.7",

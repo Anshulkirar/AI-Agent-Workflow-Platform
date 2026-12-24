@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useDeferredValue, useMemo, useState } from "react";
-import { Activity, CircleCheck, Coins, Search, SearchX, Timer, X } from "lucide-react";
+import { Activity, CircleCheck, Coins, Play, Search, SearchX, Timer, X } from "lucide-react";
 import { buttonVariants } from "@/components/ui/button";
 import { StatTile } from "@/components/ui/PageKit";
 import { Select } from "@/components/ui/Field";
@@ -11,14 +11,17 @@ import { useNow } from "@/components/ui/use-now";
 import { cn } from "@/lib/cn";
 import { formatCompact } from "@/lib/format";
 import { formatDuration, triggerLabels } from "@/lib/runs/format";
-import { useRuns } from "@/lib/runs/store";
+import { usePermissions } from "@/lib/organizations/permissions";
+import { isActive, useRunList } from "@/lib/runs/store";
 import type { RunSourceType, RunStatus } from "@/lib/runs/types";
+import { NewRunDialog } from "./NewRunDialog";
 import { RunSourceAvatar, RunStatusBadge } from "./RunVisuals";
 
 type StatusFilter = "all" | RunStatus;
 
 const statusFilters: { value: StatusFilter; label: string }[] = [
   { value: "all", label: "All" },
+  { value: "queued", label: "Queued" },
   { value: "running", label: "Running" },
   { value: "success", label: "Success" },
   { value: "failed", label: "Failed" },
@@ -28,15 +31,17 @@ const statusFilters: { value: StatusFilter; label: string }[] = [
 const PAGE_SIZE = 25;
 const columns = "md:grid-cols-[minmax(0,1.6fr)_minmax(0,1.2fr)_110px_90px_80px_80px_110px]";
 
-export function RunsList({ initialSource }: { initialSource?: string }) {
-  const runs = useRuns();
+export function RunsList({ initialSource, initialAgent }: { initialSource?: string; initialAgent?: string }) {
+  const { items: runs, status: loadState, error, reload } = useRunList();
+  const canStart = usePermissions().can("runs:create");
+  const [starting, setStarting] = useState(Boolean(initialAgent));
   const [status, setStatus] = useState<StatusFilter>("all");
   const [type, setType] = useState<"all" | RunSourceType>("all");
   const [sourceId, setSourceId] = useState<string | null>(initialSource ?? null);
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState(PAGE_SIZE);
   const term = useDeferredValue(query.trim().toLowerCase());
-  const now = useNow(runs.some((run) => run.status === "running"), 500);
+  const now = useNow(runs.some(isActive), 500);
 
   const clearSource = () => {
     setSourceId(null);
@@ -73,10 +78,26 @@ export function RunsList({ initialSource }: { initialSource?: string }) {
 
   return (
     <div className="space-y-6">
-      <header className="animate-fade-up">
-        <h1 className="text-2xl font-bold tracking-tight sm:text-[28px]">Runs</h1>
-        <p className="mt-1.5 text-sm text-muted-foreground">Every execution of your agents and workflows, with full traces.</p>
+      <header className="flex flex-col justify-between gap-4 animate-fade-up sm:flex-row sm:items-end">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight sm:text-[28px]">Runs</h1>
+          <p className="mt-1.5 text-sm text-muted-foreground">Every execution of your agents and workflows, with full traces.</p>
+        </div>
+        {canStart && (
+          <button type="button" onClick={() => setStarting(true)} className={buttonVariants({ className: "self-start sm:self-auto" })}>
+            <Play size={16} />
+            New run
+          </button>
+        )}
       </header>
+
+      {starting && canStart && <NewRunDialog open onOpenChange={setStarting} agentId={initialAgent} />}
+
+      {error && loadState === "ready" && (
+        <p role="alert" className="rounded-xl border border-danger/30 bg-danger-soft px-4 py-2.5 text-sm text-danger">
+          Could not refresh: {error}
+        </p>
+      )}
 
       <section aria-label="Run statistics" className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         {stats.map((stat, index) => (
@@ -149,12 +170,22 @@ export function RunsList({ initialSource }: { initialSource?: string }) {
         </div>
       )}
 
-      {visible.length === 0 ? (
+      {loadState === "loading" ? (
+        <div aria-busy="true" aria-label="Loading runs" className="h-64 animate-pulse rounded-2xl bg-muted" />
+      ) : loadState === "error" ? (
+        <div role="alert" className="flex flex-col items-center rounded-2xl border border-dashed border-border px-6 py-16 text-center">
+          <h2 className="font-semibold">Could not load runs</h2>
+          <p className="mt-1 max-w-sm text-sm text-muted-foreground">{error}</p>
+          <button type="button" onClick={() => void reload()} className={buttonVariants({ variant: "secondary", size: "sm", className: "mt-5" })}>
+            Try again
+          </button>
+        </div>
+      ) : visible.length === 0 ? (
         <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-border px-6 py-16 text-center animate-fade-in">
           <span className="flex size-12 items-center justify-center rounded-2xl bg-muted text-muted-foreground">
             <SearchX size={22} />
           </span>
-          <h2 className="mt-4 font-semibold">No runs found</h2>
+          <h2 className="mt-4 font-semibold">{runs.length ? "No runs found" : "No runs yet"}</h2>
           <p className="mt-1 max-w-sm text-sm text-muted-foreground">Try a different filter, or run an agent to see its trace here.</p>
           <Link href="/agents" className={buttonVariants({ variant: "secondary", size: "sm", className: "mt-5" })}>
             Go to agents
@@ -173,7 +204,7 @@ export function RunsList({ initialSource }: { initialSource?: string }) {
           </div>
           <ul className="divide-y divide-border">
             {visible.slice(0, limit).map((run) => {
-              const duration = run.status === "running" ? now - new Date(run.startedAt).getTime() : run.durationMs;
+              const duration = isActive(run) ? now - new Date(run.startedAt).getTime() : run.durationMs;
               return (
                 <li
                   key={run.id}
@@ -182,7 +213,7 @@ export function RunsList({ initialSource }: { initialSource?: string }) {
                   <div className="min-w-0">
                     <Link
                       href={`/runs/${run.id}`}
-                      className="font-mono text-sm font-semibold outline-none after:absolute after:inset-0 group-hover:text-primary focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring"
+                      className="block truncate font-mono text-sm font-semibold outline-none after:absolute after:inset-0 group-hover:text-primary focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring"
                     >
                       {run.id}
                     </Link>

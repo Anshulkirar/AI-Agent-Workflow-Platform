@@ -1,6 +1,5 @@
 import type { NodeConfigValue } from "@/lib/agents/types";
 import type { ConnectionField } from "./catalog";
-import type { CustomToolDefinition } from "./types";
 
 export type FieldErrors = Partial<Record<string, string>>;
 
@@ -60,22 +59,6 @@ export function validateConnection(fields: ConnectionField[], config: Record<str
       errors[field.key] = `${field.label} looks too short.`;
     }
   }
-  return errors;
-}
-
-export function validateCustomTool(definition: CustomToolDefinition, otherNames: string[]): FieldErrors {
-  const errors: FieldErrors = {};
-  const name = definition.name.trim();
-  if (!name) errors.name = "Give your tool a name.";
-  else if (name.length < 3) errors.name = "Use at least 3 characters.";
-  else if (otherNames.some((other) => other.toLowerCase() === name.toLowerCase())) errors.name = "A tool with this name already exists.";
-  if (definition.description.trim().length < 10) errors.description = "Describe what the tool does (10+ characters) — agents read this.";
-  if (!URL_PATTERN.test(definition.endpoint.trim())) errors.endpoint = "Enter a valid URL starting with http:// or https://.";
-  if (definition.authType !== "none" && definition.authValue.trim().length < 4) errors.authValue = "Enter the credential for this auth method.";
-  if (definition.headers.trim() && !isValidJson(definition.headers)) errors.headers = "Headers must be a JSON object.";
-  if (!definition.inputSchema.trim()) errors.inputSchema = "Describe the inputs as a JSON schema.";
-  else if (!isValidJson(definition.inputSchema)) errors.inputSchema = "This isn't valid JSON.";
-  if (!Number.isFinite(definition.timeoutSec) || definition.timeoutSec < 1 || definition.timeoutSec > 120) errors.timeoutSec = "Choose 1–120 seconds.";
   return errors;
 }
 

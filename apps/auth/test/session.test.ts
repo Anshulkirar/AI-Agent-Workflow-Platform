@@ -66,7 +66,7 @@ describe("POST /auth/logout", () => {
 
 describe("POST /internal/sessions/verify", () => {
   const verify = (payload: object) =>
-    ctx.app.inject({ method: "POST", url: "/internal/sessions/verify", payload });
+    ctx.app.inject({ method: "POST", url: "/internal/sessions/verify", headers: { "x-internal-token": "test-internal-token-of-at-least-32-characters" }, payload });
 
   it("resolves a valid token to the user and session ids", async () => {
     const token = await registerAndGetToken(ctx.app);

@@ -1,5 +1,7 @@
+import { limitOf, lockQuota, planLimitMessage, type PlanEntitlements } from "@agentflow/tenancy";
+import { AppError } from "../../errors.js";
 import type { Pool } from "@agentflow/db";
-import type { AgentDefinition } from "@agentflow/types";
+import type { AgentDefinition, TenantContext, TenantScope } from "@agentflow/types";
 
 type AgentRow = {
   id: string;
@@ -43,22 +45,36 @@ export function toAgent(row: AgentRow) {
     updatedAt: row.updated_at.toISOString(),
   };
 }
+/** Every query is limited to one organization and workspace. `user_id` only records who did it. */
 export class AgentsRepository {
   constructor(private db: Pool) {}
-  async create(userId: string, agent: AgentDefinition) {
+  async create(tenant: TenantContext, agent: AgentDefinition, plan: PlanEntitlements) {
     const client = await this.db.connect();
     try {
       await client.query("BEGIN");
+      const max = limitOf(plan, "agents");
+      if (max !== Infinity) {
+        await lockQuota(client, `agents:${tenant.workspaceId}`);
+        const { rows } = await client.query<{ count: number }>(
+          "SELECT count(*)::int AS count FROM agents WHERE workspace_id=$1",
+          [tenant.workspaceId],
+        );
+        if (rows[0]!.count >= max) {
+          throw new AppError(402, "PLAN_LIMIT_REACHED", planLimitMessage(plan, `${max} agents per workspace`));
+        }
+      }
       const row = (
         await client.query<AgentRow>(
-          `INSERT INTO agents (user_id,name,description,icon,color,status) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+          `INSERT INTO agents (user_id,name,description,icon,color,status,organization_id,workspace_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
           [
-            userId,
+            tenant.userId,
             agent.name,
             agent.description,
             agent.icon,
             agent.color,
             agent.status,
+            tenant.organizationId,
+            tenant.workspaceId,
           ],
         )
       ).rows[0]!;
@@ -66,7 +82,7 @@ export class AgentsRepository {
         `INSERT INTO agent_versions (agent_id,user_id,version,instructions,tools,knowledge,settings,workflow,changelog) VALUES ($1,$2,1,$3,$4,$5,$6,$7,'Initial version')`,
         [
           row.id,
-          userId,
+          tenant.userId,
           agent.instructions,
           agent.tools,
           agent.knowledge,
@@ -90,30 +106,23 @@ export class AgentsRepository {
       client.release();
     }
   }
-  async list(userId: string) {
+  async list(scope: TenantScope) {
     const result = await this.db.query<AgentRow>(
-      "SELECT * FROM agents WHERE user_id=$1 ORDER BY updated_at DESC",
-      [userId],
+      "SELECT * FROM agents WHERE organization_id=$1 AND workspace_id=$2 ORDER BY updated_at DESC",
+      [scope.organizationId, scope.workspaceId],
     );
     return Promise.all(
       result.rows.map((row) => this.withCurrentDefinition(row)),
     );
   }
-  async find(userId: string, id: string) {
+  async find(scope: TenantScope, id: string) {
     const result = await this.db.query<AgentRow>(
-      "SELECT * FROM agents WHERE id=$1 AND user_id=$2",
-      [id, userId],
+      "SELECT * FROM agents WHERE id=$1 AND organization_id=$2 AND workspace_id=$3",
+      [id, scope.organizationId, scope.workspaceId],
     );
     return result.rows[0] ? this.withCurrentDefinition(result.rows[0]) : null;
   }
-  async findOwner(id: string) {
-    const result = await this.db.query<{ user_id: string }>(
-      "SELECT user_id FROM agents WHERE id=$1",
-      [id],
-    );
-    return result.rows[0]?.user_id ?? null;
-  }
-  async update(userId: string, id: string, patch: Partial<AgentDefinition>) {
+  async update(tenant: TenantContext, id: string, patch: Partial<AgentDefinition>) {
     const metadata = [
       "name",
       "description",
@@ -133,17 +142,26 @@ export class AgentsRepository {
     const client = await this.db.connect();
     try {
       await client.query("BEGIN");
+      // Proves the agent is in this tenant (and locks it) before anything below writes by id alone.
+      const owned = await client.query(
+        "SELECT 1 FROM agents WHERE id=$1 AND organization_id=$2 AND workspace_id=$3 FOR UPDATE",
+        [id, tenant.organizationId, tenant.workspaceId],
+      );
+      if (!owned.rows.length) {
+        await client.query("ROLLBACK");
+        return null;
+      }
       const metaColumns = columns.filter((key) =>
         metadata.includes(key as (typeof metadata)[number]),
       );
       if (metaColumns.length) {
-        const values: [string, string, ...unknown[]] = [id, userId];
+        const values: unknown[] = [id];
         const assignments = metaColumns.map((column, index) => {
           values.push((patch as Record<string, unknown>)[column]!);
-          return `${column}=$${index + 3}`;
+          return `${column}=$${index + 2}`;
         });
         await client.query(
-          `UPDATE agents SET ${assignments.join(",")},updated_at=now() WHERE id=$1 AND user_id=$2`,
+          `UPDATE agents SET ${assignments.join(",")},updated_at=now() WHERE id=$1`,
           values,
         );
       }
@@ -177,7 +195,7 @@ export class AgentsRepository {
           `INSERT INTO agent_versions (agent_id,user_id,version,instructions,tools,knowledge,settings,workflow,changelog) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'Configuration updated')`,
           [
             id,
-            userId,
+            tenant.userId,
             version,
             instructions,
             tools,
@@ -189,16 +207,13 @@ export class AgentsRepository {
           ],
         );
         await client.query(
-          "UPDATE agents SET current_version=$1,updated_at=now() WHERE id=$2 AND user_id=$3",
-          [version, id, userId],
+          "UPDATE agents SET current_version=$1,updated_at=now() WHERE id=$2",
+          [version, id],
         );
       } else
-        await client.query(
-          "UPDATE agents SET updated_at=now() WHERE id=$1 AND user_id=$2",
-          [id, userId],
-        );
+        await client.query("UPDATE agents SET updated_at=now() WHERE id=$1", [id]);
       await client.query("COMMIT");
-      return this.find(userId, id);
+      return this.find(tenant, id);
     } catch (error) {
       await client.query("ROLLBACK");
       throw error;
@@ -206,18 +221,18 @@ export class AgentsRepository {
       client.release();
     }
   }
-  async remove(userId: string, id: string) {
+  async remove(scope: TenantScope, id: string) {
     return (
       (
         await this.db.query(
-          "DELETE FROM agents WHERE id=$1 AND user_id=$2 RETURNING id",
-          [id, userId],
+          "DELETE FROM agents WHERE id=$1 AND organization_id=$2 AND workspace_id=$3 RETURNING id",
+          [id, scope.organizationId, scope.workspaceId],
         )
       ).rowCount === 1
     );
   }
   async createVersion(
-    userId: string,
+    tenant: TenantContext,
     id: string,
     configuration: {
       instructions: string;
@@ -233,8 +248,8 @@ export class AgentsRepository {
       await client.query("BEGIN");
       const current = (
         await client.query<{ version: number }>(
-          "SELECT v.version FROM agent_versions v JOIN agents a ON a.id=v.agent_id WHERE v.agent_id=$1 AND v.version=a.current_version",
-          [id],
+          "SELECT v.version FROM agent_versions v JOIN agents a ON a.id=v.agent_id WHERE a.id=$1 AND a.organization_id=$2 AND a.workspace_id=$3 AND v.version=a.current_version",
+          [id, tenant.organizationId, tenant.workspaceId],
         )
       ).rows[0];
       if (!current) {
@@ -246,7 +261,7 @@ export class AgentsRepository {
         `INSERT INTO agent_versions (agent_id,user_id,version,instructions,tools,knowledge,settings,workflow,changelog) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
         [
           id,
-          userId,
+          tenant.userId,
           version,
           configuration.instructions,
           configuration.tools,
@@ -259,8 +274,8 @@ export class AgentsRepository {
         ],
       );
       await client.query(
-        "UPDATE agents SET current_version=$1,updated_at=now() WHERE id=$2 AND user_id=$3",
-        [version, id, userId],
+        "UPDATE agents SET current_version=$1,updated_at=now() WHERE id=$2",
+        [version, id],
       );
       await client.query("COMMIT");
       return version;
@@ -271,30 +286,30 @@ export class AgentsRepository {
       client.release();
     }
   }
-  async versions(userId: string, id: string) {
+  async versions(scope: TenantScope, id: string) {
     return (
       await this.db.query(
-        `SELECT v.id,v.agent_id,v.version,v.instructions,v.tools,v.knowledge,v.settings,v.workflow,v.changelog,v.created_at,a.current_version FROM agent_versions v JOIN agents a ON a.id=v.agent_id WHERE a.id=$1 AND a.user_id=$2 ORDER BY v.version DESC`,
-        [id, userId],
+        `SELECT v.id,v.agent_id,v.version,v.instructions,v.tools,v.knowledge,v.settings,v.workflow,v.changelog,v.created_at,a.current_version FROM agent_versions v JOIN agents a ON a.id=v.agent_id WHERE a.id=$1 AND a.organization_id=$2 AND a.workspace_id=$3 ORDER BY v.version DESC`,
+        [id, scope.organizationId, scope.workspaceId],
       )
     ).rows;
   }
-  async version(userId: string, id: string, version: number) {
+  async version(scope: TenantScope, id: string, version: number) {
     return (
       (
         await this.db.query(
-          `SELECT v.id,v.agent_id,v.version,v.instructions,v.tools,v.knowledge,v.settings,v.workflow,v.changelog,v.created_at,a.current_version FROM agent_versions v JOIN agents a ON a.id=v.agent_id WHERE a.id=$1 AND a.user_id=$2 AND v.version=$3`,
-          [id, userId, version],
+          `SELECT v.id,v.agent_id,v.version,v.instructions,v.tools,v.knowledge,v.settings,v.workflow,v.changelog,v.created_at,a.current_version FROM agent_versions v JOIN agents a ON a.id=v.agent_id WHERE a.id=$1 AND a.organization_id=$2 AND a.workspace_id=$3 AND v.version=$4`,
+          [id, scope.organizationId, scope.workspaceId, version],
         )
       ).rows[0] ?? null
     );
   }
-  async activateVersion(userId: string, id: string, version: number) {
+  async activateVersion(scope: TenantScope, id: string, version: number) {
     return (
       (
         await this.db.query(
-          `UPDATE agents a SET current_version=$3,updated_at=now() FROM agent_versions v WHERE a.id=$1 AND a.user_id=$2 AND v.agent_id=a.id AND v.version=$3 RETURNING a.id`,
-          [id, userId, version],
+          `UPDATE agents a SET current_version=$4,updated_at=now() FROM agent_versions v WHERE a.id=$1 AND a.organization_id=$2 AND a.workspace_id=$3 AND v.agent_id=a.id AND v.version=$4 RETURNING a.id`,
+          [id, scope.organizationId, scope.workspaceId, version],
         )
       ).rowCount === 1
     );

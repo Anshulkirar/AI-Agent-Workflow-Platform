@@ -3,7 +3,7 @@ import { createCollectionStore } from "@/lib/create-store";
 import { seedConnections } from "./seed";
 import type { IntegrationConnection, IntegrationEvent } from "./types";
 
-const collection = createCollectionStore<IntegrationConnection>({ key: "agentflow-integrations-v1", seed: seedConnections });
+const collection = createCollectionStore<IntegrationConnection>({ key: "agentflow-integrations-v1", seed: seedConnections, scoped: true });
 
 export const useConnections = collection.useAll;
 
