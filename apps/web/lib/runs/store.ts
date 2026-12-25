@@ -6,7 +6,7 @@ import type { Run } from "./types";
 
 const POLL_MS = 2000;
 
-export const isActive = (run: Run) => run.status === "queued" || run.status === "running";
+export const isActive = (run: Run) => run.status === "queued" || run.status === "running" || run.status === "waiting";
 
 const runs = createRemoteList<Run>(async () => {
   // Runs used to be simulated and kept in the browser. Drop that copy.

@@ -45,6 +45,9 @@ export type WorkflowNodeKind =
   | "tool"
   | "condition"
   | "transform"
+  | "delay"
+  | "loop"
+  | "subworkflow"
   | "output";
 
 export type NodeRunStatus = "idle" | "running" | "success" | "error" | "skipped";

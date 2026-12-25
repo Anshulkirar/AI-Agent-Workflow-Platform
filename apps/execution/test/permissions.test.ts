@@ -12,10 +12,10 @@ const RUN = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 let role: OrgRole = "viewer";
 let startedBy = USER;
 const run = () => ({ id: RUN, user_id: startedBy, status: "running", queued_at: new Date(), created_at: new Date(), updated_at: new Date() });
-const db = {
-  query: async (sql: string) =>
-    sql.includes("execution_logs") ? { rows: [] } : { rows: [run()], rowCount: 1 },
-} as unknown as Pool;
+const query = async (sql: string) =>
+  sql.includes("execution_logs") ? { rows: [] } : { rows: [run()], rowCount: 1 };
+// Cancelling runs in a transaction, which takes its own connection.
+const db = { query, connect: async () => ({ query, release: () => {} }) } as unknown as Pool;
 
 const app = buildApp({
   config: loadConfig({

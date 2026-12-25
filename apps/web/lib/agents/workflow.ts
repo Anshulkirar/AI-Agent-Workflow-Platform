@@ -113,6 +113,11 @@ export function planExecution(nodes: PlanNode[], edges: PlanEdge[]): ExecutionPl
 
   if (!inputs.length) plan.errors.push("Add a User Input node to start the workflow.");
   if (!outputs.length) plan.errors.push("Add an Output node to return results.");
+  for (const node of nodes) {
+    if ((node.data.kind === "loop" || node.data.kind === "subworkflow") && !node.data.config.workflowId) {
+      plan.errors.push(`Choose a workflow for "${node.data.label}".`);
+    }
+  }
   if (plan.errors.length) return plan;
 
   const followable = (edge: PlanEdge) => {
@@ -227,6 +232,12 @@ export function mockNodeOutput(data: WorkflowNodeData, input: string) {
       return `Condition "${data.config.expression}" evaluated to true → following Yes branch`;
     case "transform":
       return `Condensed findings into ${data.config.maxWords ?? 200} words with citations`;
+    case "delay":
+      return `Would wait ${data.config.seconds ?? 0}s (skipped in a test run)`;
+    case "loop":
+      return `Would run the chosen workflow up to ${data.config.maxIterations ?? 10} times (simulated)`;
+    case "subworkflow":
+      return "Would run the chosen workflow and pass on its output (simulated)";
     case "output":
       return `Returned ${String(data.config.format ?? "Markdown").toLowerCase()} response to the user`;
     case "tool":

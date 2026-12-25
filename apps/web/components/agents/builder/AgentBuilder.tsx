@@ -54,6 +54,7 @@ function AgentBuilder({ agent }: { agent: Agent }) {
         { label: "Knowledge", href: `/agents/${agent.id}/edit?step=knowledge` },
         { label: "Settings", href: `/agents/${agent.id}/edit?step=model` },
         { label: "Runs", href: `/runs?source=${agent.id}` },
+        { label: "History", href: `/agents/${agent.id}/history` },
       ]}
       initialGraph={initialGraph}
       initialSettings={agent.settings}

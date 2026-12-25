@@ -19,7 +19,9 @@ import { createMeter, CreditsExhaustedError } from "./metering.js";
 import { createLlmBilling } from "./llm-billing.js";
 import { startConsumers, type Source } from "./consumer.js";
 import { createQueue } from "./queue.js";
-import { executeLocalNode, runGraph, type WorkflowGraph, type WorkflowNode } from "./workflow-engine.js";
+import { executeLocalNode, WorkflowPaused, type WorkflowGraph, type WorkflowNode } from "./workflow-engine.js";
+import { cancelOrphans, linkChild, runChildNode, runDelayNode, runWorkflowSegment, saveNodeRun, wakeRuns, type FlowRun } from "./flow-nodes.js";
+import { expireApprovals, notifyApprovers, pauseRun } from "./approvals.js";
 import { beginRun, completeRun, endAttempt, failRun, unfinishedRuns } from "./run-state.js";
 
 const env = z
@@ -202,6 +204,7 @@ function renderEmail(template: string, variables: Record<string, unknown>, local
     low_credits: "Your organization has {{balance}} credits remaining.",
     usage_limit: "Your organization usage limit has been reached.",
     renewal_reminder: "Your subscription renews soon.",
+    approval_requested: "The workflow \"{{workflow}}\" is waiting for your approval: {{url}}",
   };
   const indian: Record<string, string> = {
     welcome: "AgentFlow में आपका स्वागत है, {{name}}.",
@@ -287,6 +290,37 @@ const sweep = async () => {
 setInterval(sweep, 60_000).unref();
 void sweep();
 
+const notify = () => notifyApprovers(db, { url: env.AUTH_SERVICE_URL, token: env.INTERNAL_API_TOKEN }, env.APP_URL)
+  .catch((error) => emit({ level: "error", event: "approval_notification_failed", error: error instanceof Error ? error.message : String(error) }));
+let checkingApprovals = false;
+setInterval(async () => {
+  if (checkingApprovals) return;
+  checkingApprovals = true;
+  try {
+    for (const id of await expireApprovals(db)) await addLog(id, "error", "The approval request timed out.");
+    await notify();
+  } catch (error) {
+    emit({ level: "error", event: "approval_expiry_failed", error: error instanceof Error ? error.message : String(error) });
+  } finally {
+    checkingApprovals = false;
+  }
+}, 15_000).unref();
+
+// Resumes runs whose delay or child run is over, and cancels children of runs that ended badly.
+let waking = false;
+setInterval(async () => {
+  if (waking) return;
+  waking = true;
+  try {
+    await cancelOrphans(db);
+    for (const id of await wakeRuns(db)) await redis.rpush(executionQueue.name, id);
+  } catch (error) {
+    emit({ level: "error", event: "wake_failed", error: error instanceof Error ? error.message : String(error) });
+  } finally {
+    waking = false;
+  }
+}, 1000).unref();
+
 async function execute(id: string): Promise<"retry" | void> {
   const run = await db.query<{
     timeout_ms: number;
@@ -296,8 +330,10 @@ async function execute(id: string): Promise<"retry" | void> {
     user_id: string;
     organization_id: string;
     workspace_id: string;
+    agent_version: number | null;
+    tools_disabled: boolean;
   }>(
-    "SELECT timeout_ms, source_type, source_id, input, user_id, organization_id, workspace_id FROM execution_runs WHERE id = $1",
+    "SELECT timeout_ms, source_type, source_id, input, user_id, organization_id, workspace_id, agent_version, tools_disabled FROM execution_runs WHERE id = $1",
     [id],
   );
   const row = run.rows[0];
@@ -323,7 +359,7 @@ async function execute(id: string): Promise<"retry" | void> {
     }
     await chargeRun(tenant, id, row.source_type === "workflow" ? "workflow" : "agent");
     const output = row.source_type === "workflow"
-      ? await executeWorkflow(id, row.source_id, row.input, tenant, row.timeout_ms)
+      ? await executeWorkflow({ ...tenant, id, attempt, timeoutMs: row.timeout_ms }, row.source_id, row.input)
       : await runAgent(
           {
             db,
@@ -332,7 +368,7 @@ async function execute(id: string): Promise<"retry" | void> {
             knowledge: { client: knowledge, topK: env.AGENT_RETRIEVAL_TOP_K },
             addLog,
             saveToolStep: (runId, step) =>
-              saveNodeRun(runId, { id: step.id, data: { kind: "tool", label: step.name } }, step.status, step.input, step.output, step.error, 1, 1),
+              saveNodeRun(db, runId, { id: step.id, data: { kind: "tool", label: step.name } }, step.status, step.input, step.output, step.error, 1),
             beforeToolCall: (runId, callNumber) => chargeToolCall(tenant, runId, callNumber),
             billing: {
               assertCredits: () => llmBilling.assertCredits(tenant.organizationId),
@@ -341,12 +377,32 @@ async function execute(id: string): Promise<"retry" | void> {
             limits: { maxToolIterations: env.AGENT_MAX_TOOL_ITERATIONS, maxTotalTokens: env.AGENT_MAX_TOTAL_TOKENS },
           },
           { runId: id, tenant },
-          await fetchAgentDefinition(env.AGENT_SERVICE_URL, env.INTERNAL_API_TOKEN, row.source_id, tenant),
+          {
+            ...(await fetchAgentDefinition(env.AGENT_SERVICE_URL, env.INTERNAL_API_TOKEN, row.source_id, tenant, row.agent_version ?? undefined)),
+            toolsDisabled: row.tools_disabled,
+          },
           row.input,
           row.timeout_ms,
         );
     if (await completeRun(db, id, attempt, output)) await addLog(id, "success", "Execution completed");
   } catch (error) {
+    if (error instanceof WorkflowPaused) {
+      const paused = await pauseRun(
+        db,
+        { id, attempt, userId: row.user_id, organizationId: row.organization_id, workspaceId: row.workspace_id },
+        error.graph,
+        error.requests,
+      );
+      if (paused) {
+        if (error.requests.length) {
+          await addLog(id, "info", `Waiting for approval: ${error.requests.map(({ node }) => node.data.label || node.id).join(", ")}`);
+          await notify();
+        } else {
+          await addLog(id, "info", "Waiting for a delay or a sub-workflow");
+        }
+      }
+      return;
+    }
     const message = error instanceof Error ? error.message : "Execution failed";
     // Running again cannot fix a bad key or a rejected request.
     const unpaid = error instanceof CreditsExhaustedError;
@@ -465,30 +521,34 @@ async function processKnowledge(id: string) {
 
 type RunTenant = TenantScope & { userId: string };
 
-async function executeWorkflow(runId: string, workflowId: string, input: unknown, tenant: RunTenant, timeoutMs: number) {
+async function lookupWorkflow(workflowId: string, scope: TenantScope, version?: number) {
   const response = await fetch(`${env.WORKFLOW_SERVICE_URL.replace(/\/$/, "")}/internal/workflows/${workflowId}/lookup`, {
     method: "POST",
     headers: { "content-type": "application/json", ...internalHeaders(env.INTERNAL_API_TOKEN) },
-    body: JSON.stringify({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId }),
+    body: JSON.stringify({ organizationId: scope.organizationId, workspaceId: scope.workspaceId, ...(version && { version }) }),
+    signal: AbortSignal.timeout(10_000),
   });
   if (!response.ok) throw new Error(`Workflow source returned ${response.status}`);
-  const workflow = await response.json() as { graph: WorkflowGraph };
-  const output = await runGraph(workflow.graph, input, timeoutMs, {
-    beforeLayer: async () => {
-      const current = await db.query<{ status: string }>("SELECT status FROM execution_runs WHERE id=$1", [runId]);
-      if (current.rows[0]?.status === "cancelled") throw new Error("Workflow execution cancelled");
-    },
-    saveNode: (node, status, nodeInput, nodeOutput, error, attempt) => saveNodeRun(runId, node, status, nodeInput, nodeOutput, error, attempt, 1),
-    runNode: (node, nodeInput, remainingMs) => executeWorkflowNode(runId, node, nodeInput, tenant, remainingMs),
-  });
-  await db.query("UPDATE execution_runs SET output=$2 WHERE id=$1", [runId, JSON.stringify(output)]);
+  return await response.json() as { name: string; version: number; graph: WorkflowGraph };
+}
+
+async function executeWorkflow(run: FlowRun, workflowId: string, input: unknown) {
+  const output = await runWorkflowSegment(db, run, input, () => lookupWorkflow(workflowId, run),
+    (node, nodeInput, remainingMs) => executeWorkflowNode(run, node, nodeInput, remainingMs));
+  await db.query("UPDATE execution_runs SET output=$2 WHERE id=$1", [run.id, JSON.stringify(output)]);
   return output;
 }
 
-async function executeWorkflowNode(runId: string, node: WorkflowNode, input: unknown, tenant: RunTenant, timeoutMs: number): Promise<unknown> {
+async function executeWorkflowNode(run: FlowRun, node: WorkflowNode, input: unknown, timeoutMs: number): Promise<unknown> {
+  const runId = run.id;
+  const tenant: RunTenant = { userId: run.userId, organizationId: run.organizationId, workspaceId: run.workspaceId };
   const kind = node.data.kind;
   const local = executeLocalNode(node, input);
   if (local) return local.output;
+  if (kind === "delay") return runDelayNode(db, runId, node, input);
+  if (kind === "subworkflow" || kind === "loop") {
+    return runChildNode({ db, lookupWorkflow, enqueue: (id) => redis.rpush(executionQueue.name, id) }, run, node, input);
+  }
   if (kind === "tool") {
     const id = node.data.toolId;
     if (!id) throw new Error("Tool node has no toolId");
@@ -513,9 +573,10 @@ async function executeWorkflowNode(runId: string, node: WorkflowNode, input: unk
       headers: { "content-type": "application/json", "idempotency-key": `node:${runId}:${node.id}` },
     });
     if (!response.ok) throw new Error(`Agent execution returned ${response.status}`);
-    const run = await response.json() as { id: string; status: string };
-    if (run.status === "failed" || run.status === "cancelled") await requeue(run.id);
-    return pollRun(run.id, tenant, timeoutMs);
+    const child = await response.json() as { id: string; status: string };
+    await linkChild(db, runId, node.id, child.id);
+    if (child.status === "failed" || child.status === "cancelled") await requeue(child.id);
+    return pollRun(child.id, tenant, timeoutMs);
   }
   throw new Error(`Unsupported workflow node kind: ${kind}`);
 }
@@ -550,18 +611,6 @@ async function pollRun(runId: string, tenant: RunTenant, timeoutMs: number) {
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
   throw new Error("Agent execution timed out");
-}
-
-async function saveNodeRun(runId: string, node: WorkflowNode, status: string, input: unknown, output: unknown, error: string | null, attempt: number, maxAttempts: number) {
-  await db.query(
-    `INSERT INTO workflow_node_runs (run_id,node_id,node_kind,status,input,output,error_message,attempt,max_attempts,started_at,completed_at,updated_at)
-     VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8,$9,
-       CASE WHEN $4::text IS NOT NULL THEN now() ELSE NULL END,
-       CASE WHEN $4 IN ('completed','failed','cancelled','skipped') THEN now() ELSE NULL END,now())
-     ON CONFLICT (run_id,node_id) DO UPDATE SET status=$4,node_kind=$3,input=$5,output=$6::jsonb,error_message=$7,
-       attempt=$8,completed_at=CASE WHEN $4 IN ('completed','failed','cancelled','skipped') THEN COALESCE(workflow_node_runs.completed_at,now()) ELSE workflow_node_runs.completed_at END,updated_at=now()`,
-    [runId, node.id, node.data.kind, status, JSON.stringify(input ?? {}), output === null ? null : JSON.stringify(output), error, attempt, maxAttempts],
-  );
 }
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {

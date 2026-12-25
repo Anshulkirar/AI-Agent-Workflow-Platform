@@ -89,6 +89,12 @@ export function runsRoutes(
     return repository.nodeRuns(id);
   });
 
+  app.get("/runs/:id/children", { config: { permission: "runs:read" } }, async (request) => {
+    const { id } = ids.parse(request.params);
+    await findRun(request.tenant, id);
+    return repository.children(request.tenant, id);
+  });
+
   app.get("/runs/:id", { config: { permission: "runs:read" } }, async (request) => {
     const { id } = ids.parse(request.params);
     return findRun(request.tenant, id);
@@ -97,8 +103,8 @@ export function runsRoutes(
   app.post("/runs/:id/cancel", { config: { permission: "runs:create" } }, async (request) => {
     const { id } = ids.parse(request.params);
     const existing = await findManageableRun(request.tenant, id);
-    if (!["queued", "running"].includes(existing.status)) {
-      throw conflict("Only queued or running runs can be cancelled.");
+    if (!["queued", "running", "waiting", "waiting_approval"].includes(existing.status)) {
+      throw conflict("Only unfinished runs can be cancelled.");
     }
     return (await repository.cancel(request.tenant, id))!;
   });
@@ -123,6 +129,9 @@ export function runsRoutes(
       sourceName: original.source.name,
       trigger: "rerun",
       input: original.input,
+      // A rerun must not gain tools, or move to another version.
+      agentVersion: original.agentVersion,
+      disableTools: original.toolsDisabled,
       timeoutMs: retry.timeoutMs ?? original.timeoutMs,
       maxAttempts: retry.maxAttempts ?? original.maxAttempts,
       rerunOf: id,

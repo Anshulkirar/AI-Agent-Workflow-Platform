@@ -129,3 +129,11 @@ test("the run's token limit stops the loop and caps each request", async () => {
   assert.equal(run.sent.length, 3);
   assert.equal(run.sent[1]!.max_tokens, 180);
 });
+
+test("with tools turned off, none are offered or looked up", async () => {
+  const run = setup([anthropicAnswer], { ok: true, result: "unused" });
+  run.deps.tools.list = async () => assert.fail("tools must not be listed");
+  await runAgent(run.deps, context, { ...agent("claude-haiku-5-5"), toolsDisabled: true }, "hi", 5000);
+  assert.equal(run.sent[0]!.tools?.length ?? 0, 0);
+  assert.equal(run.executed.length, 0);
+});

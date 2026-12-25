@@ -1,9 +1,11 @@
 "use client";
 
 import { Copy, Trash2, X } from "lucide-react";
+import { useParams } from "next/navigation";
 import { Field, inputClass } from "@/components/ui/Field";
 import { getNodeVisual, models, toolsById, type ToolField } from "@/lib/agents/catalog";
 import { useAgents } from "@/lib/agents/store";
+import { useWorkflows } from "@/lib/workflows/store";
 import type { NodeConfigValue, WorkflowNodeData, WorkflowNodeKind } from "@/lib/agents/types";
 import { cn } from "@/lib/cn";
 import { ConfigField } from "./ConfigField";
@@ -31,13 +33,40 @@ const kindFields: Record<Exclude<WorkflowNodeKind, "tool">, ToolField[]> = {
   condition: [
     { key: "expression", label: "Expression", type: "text", defaultValue: "", hint: "The Yes branch runs when this evaluates to true." },
   ],
+  delay: [
+    { key: "seconds", label: "Wait (seconds)", type: "number", min: 1, max: 604800, defaultValue: 60, hint: "Up to 7 days. No worker is held while the run waits." },
+  ],
+  subworkflow: [
+    { key: "workflowId", label: "Workflow", type: "select", options: [], defaultValue: "", hint: "Receives this node's input; its output is passed on." },
+    { key: "version", label: "Version", type: "number", min: 0, defaultValue: 0, hint: "0 uses the current version." },
+    { key: "retries", label: "Retries", type: "number", min: 0, max: 5, defaultValue: 0, hint: "Retrying repeats any tool calls the workflow makes." },
+  ],
+  loop: [
+    { key: "workflowId", label: "Loop body (workflow)", type: "select", options: [], defaultValue: "" },
+    {
+      key: "mode",
+      label: "Repeat",
+      type: "select",
+      options: [{ value: "forEach", label: "For each item in a list" }, { value: "times", label: "A set number of times" }, { value: "until", label: "Until a condition is met" }],
+      defaultValue: "forEach",
+    },
+    { key: "itemsField", label: "List field", type: "text", defaultValue: "items", hint: "Each run gets {item, index}. Leave empty if the input is the list." },
+    { key: "times", label: "Times", type: "number", min: 1, max: 100, defaultValue: 3 },
+    { key: "untilField", label: "Stop when this output field", type: "text", defaultValue: "" },
+    { key: "untilEquals", label: "Equals", type: "text", defaultValue: "", hint: "Leave empty to stop when the field is true." },
+    { key: "maxIterations", label: "Maximum iterations", type: "number", min: 1, max: 100, defaultValue: 10, hint: "The run fails rather than go past this." },
+    { key: "retries", label: "Retries per iteration", type: "number", min: 0, max: 5, defaultValue: 0 },
+  ],
   output: [
     { key: "format", label: "Format", type: "select", options: ["Markdown", "JSON", "Plain text"], defaultValue: "Markdown" },
     { key: "destination", label: "Destination", type: "select", options: ["Return to user", "Webhook", "Email"], defaultValue: "Return to user" },
   ],
 };
 
-function fieldsFor(data: WorkflowNodeData, agents: { id: string; name: string }[]): ToolField[] {
+/** Loop settings that only one mode uses. */
+const modeFields: Record<string, string> = { itemsField: "forEach", times: "times", untilField: "until", untilEquals: "until" };
+
+function fieldsFor(data: WorkflowNodeData, agents: { id: string; name: string }[], workflows: { id: string; name: string }[]): ToolField[] {
   if (data.kind === "tool") return data.toolId ? (toolsById.get(data.toolId)?.fields ?? []) : [];
   if (data.kind === "agent") {
     return kindFields.agent.map((field) =>
@@ -45,6 +74,16 @@ function fieldsFor(data: WorkflowNodeData, agents: { id: string; name: string }[
         ? { ...field, options: [{ value: "", label: "Select an agent…" }, ...agents.map((agent) => ({ value: agent.id, label: agent.name }))] }
         : field,
     );
+  }
+  if (data.kind === "loop" || data.kind === "subworkflow") {
+    const mode = String(data.config.mode ?? "forEach");
+    return kindFields[data.kind]
+      .filter((field) => !modeFields[field.key] || modeFields[field.key] === mode)
+      .map((field) =>
+        field.key === "workflowId"
+          ? { ...field, options: [{ value: "", label: "Select a workflow…" }, ...workflows.map((workflow) => ({ value: workflow.id, label: workflow.name }))] }
+          : field,
+      );
   }
   return kindFields[data.kind];
 }
@@ -75,6 +114,9 @@ export function NodeConfigPanel({
   const Icon = visual.icon;
   const tool = data.toolId ? toolsById.get(data.toolId) : undefined;
   const agents = useAgents().filter((agent) => agent.status !== "archived");
+  // A workflow cannot run itself.
+  const { id: currentId } = useParams<{ id: string }>();
+  const workflows = useWorkflows().filter((workflow) => workflow.id !== currentId);
 
   return (
     <div className="flex h-full flex-col">
@@ -108,7 +150,7 @@ export function NodeConfigPanel({
 
         {tool && <p className="rounded-xl bg-muted px-3 py-2.5 text-xs leading-5 text-muted-foreground">{tool.description}</p>}
 
-        {fieldsFor(data, agents).map((field) => (
+        {fieldsFor(data, agents, workflows).map((field) => (
           <ConfigField
             key={field.key}
             field={field}

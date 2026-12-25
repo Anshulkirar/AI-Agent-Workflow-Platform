@@ -19,6 +19,7 @@ const versionIds = z.object({
 const scopeSchema = z.object({
   organizationId: z.uuid(),
   workspaceId: z.uuid(),
+  version: z.number().int().positive().optional(),
 });
 
 // `request.tenant` is verified by registerTenancy (see app.ts). A workflow in another organization or
@@ -122,9 +123,13 @@ export function workflowsRoutes(
   // For execution and the worker. POST, so that fetching a user-supplied URL can't reach it.
   app.post("/internal/workflows/:id/lookup", async (request) => {
     const { id } = ids.parse(request.params);
-    const workflow = await repository.find(scopeSchema.parse(request.body), id);
+    const scope = scopeSchema.parse(request.body);
+    const workflow = await repository.find(scope, id);
     if (!workflow) throw notFound("Workflow");
-    const { name, graph, settings } = workflow;
-    return { id, name, graph, settings };
+    const { name, settings } = workflow;
+    // A sub-workflow or loop may be pinned to a version.
+    const pinned = scope.version ? await repository.version(scope, id, scope.version) : null;
+    if (scope.version && !pinned) throw notFound("Workflow version");
+    return { id, name, graph: pinned?.graph ?? workflow.graph, settings, version: scope.version ?? workflow.version };
   });
 }

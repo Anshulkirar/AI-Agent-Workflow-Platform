@@ -1,12 +1,13 @@
 import { canOnResource } from "@agentflow/types";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { AppError, forbidden, notFound } from "../../errors.js";
+import { AppError, conflict, forbidden, notFound } from "../../errors.js";
 import type { ResolveEntitlements } from "@agentflow/tenancy";
 import {
   agentInputSchema,
   agentPatchSchema,
   createVersionSchema,
+  rollbackSchema,
 } from "./agents.schemas.js";
 import { AgentsRepository } from "./agents.repository.js";
 
@@ -99,6 +100,17 @@ export function agentsRoutes(
     const found = await repository.version(request.tenant, id, version);
     if (!found) throw notFound("Agent version");
     return found;
+  });
+  app.post("/agents/:id/versions/:version/rollback", { config: { permission: "agents:write" } }, async (request, reply) => {
+    const { id, version } = versionIds.parse(request.params);
+    const body = rollbackSchema.parse(request.body);
+    const result = await repository.rollback(request.tenant, id, version, body.expectedCurrentVersion, body.reason);
+    if ("error" in result) {
+      if (result.error === "stale") throw conflict(`The agent is now at version ${result.current}. Review it before rolling back.`);
+      if (result.error === "current") throw conflict("That version is already the current one.");
+      throw notFound("Agent version");
+    }
+    return reply.code(201).send(await repository.find(request.tenant, id));
   });
   app.post("/agents/:id/versions/:version/activate", { config: { permission: "agents:write" } }, async (request) => {
     const { id, version } = versionIds.parse(request.params);

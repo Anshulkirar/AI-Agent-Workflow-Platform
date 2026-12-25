@@ -26,7 +26,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-type ServerStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
+type ServerStatus = "queued" | "running" | "waiting" | "waiting_approval" | "completed" | "failed" | "cancelled";
 
 type ServerLog = {
   id: number;
@@ -55,6 +55,7 @@ type ServerRun = {
   usage?: { model?: string };
   citations?: Run["citations"];
   rerunOf?: string;
+  parentRunId?: string;
   logs?: ServerLog[];
 };
 
@@ -62,7 +63,7 @@ type ServerRun = {
 type ServerNode = {
   node_id: string;
   node_kind: StepKind;
-  status: "pending" | "queued" | "running" | "completed" | "failed" | "cancelled" | "skipped";
+  status: "pending" | "queued" | "running" | "waiting" | "completed" | "failed" | "cancelled" | "skipped";
   input: unknown;
   output: unknown;
   error_message: string | null;
@@ -74,6 +75,8 @@ type ServerNode = {
 const runStatus: Record<ServerStatus, RunStatus> = {
   queued: "queued",
   running: "running",
+  waiting: "waiting",
+  waiting_approval: "waiting",
   completed: "success",
   failed: "failed",
   cancelled: "cancelled",
@@ -83,6 +86,7 @@ const stepStatus: Record<ServerNode["status"], StepStatus> = {
   pending: "pending",
   queued: "pending",
   running: "running",
+  waiting: "pending",
   completed: "success",
   failed: "failed",
   cancelled: "skipped",
@@ -210,6 +214,7 @@ function toRun(run: ServerRun, nodes: ServerNode[] = []): Run {
     logs,
     ...(run.citations?.length ? { citations: run.citations } : {}),
     ...(run.rerunOf ? { rerunOf: run.rerunOf } : {}),
+    ...(run.parentRunId ? { parentRunId: run.parentRunId } : {}),
   };
 }
 

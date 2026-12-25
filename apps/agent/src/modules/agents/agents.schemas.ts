@@ -179,6 +179,11 @@ export const agentPatchSchema = agentPatchShape.superRefine((agent, ctx) => {
       message: "Knowledge references must be unique.",
     });
 });
+export const rollbackSchema = z.object({
+  /** The version the person saw as current. */
+  expectedCurrentVersion: z.number().int().positive(),
+  reason: z.string().trim().max(500).optional(),
+});
 export const createVersionSchema = z.object({
   instructions: z.string().max(100000),
   tools: z.array(referenceSchema).max(100),

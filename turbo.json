@@ -1,6 +1,6 @@
 {
   "$schema": "https://turborepo.com/schema.json",
-  "concurrency": "13",
+  "concurrency": "18",
   "tasks": {
     "build": {
       "dependsOn": ["^build"],

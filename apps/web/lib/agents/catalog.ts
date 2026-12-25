@@ -27,6 +27,9 @@ import {
   Users,
   Webhook,
   WandSparkles,
+  Repeat,
+  Timer,
+  Workflow as WorkflowIcon,
   Wrench,
 } from "lucide-react";
 import {
@@ -446,6 +449,9 @@ const kindVisuals: Record<Exclude<WorkflowNodeKind, "tool">, Omit<NodeTemplate, 
   agent: { label: "Agent", description: "Delegate a task to one of your agents", icon: Bot, tone: "bg-violet-500/10 text-violet-600 dark:text-violet-400" },
   transform: { label: "Summarize", description: "Condense and format results", icon: WandSparkles, tone: "bg-fuchsia-500/10 text-fuchsia-600 dark:text-fuchsia-400" },
   condition: { label: "Condition", description: "Branch on an expression", icon: GitBranch, tone: "bg-amber-500/10 text-amber-600 dark:text-amber-400" },
+  delay: { label: "Delay", description: "Wait before continuing", icon: Timer, tone: "bg-sky-500/10 text-sky-600 dark:text-sky-400" },
+  loop: { label: "Loop", description: "Run a workflow repeatedly, with a limit", icon: Repeat, tone: "bg-amber-500/10 text-amber-600 dark:text-amber-400" },
+  subworkflow: { label: "Sub-workflow", description: "Run another workflow and use its output", icon: WorkflowIcon, tone: "bg-violet-500/10 text-violet-600 dark:text-violet-400" },
   output: { label: "Output", description: "Return the final answer", icon: FileOutput, tone: "bg-foreground text-background" },
 };
 
@@ -466,6 +472,14 @@ export const nodeTemplates: NodeTemplate[] = [
   })),
   { key: "output", kind: "output", group: "Output", ...kindVisuals.output },
 ];
+
+/** Only workflows run these, so the agent builder does not offer them. */
+export const flowTemplates: NodeTemplate[] = (["delay", "loop", "subworkflow"] as const).map((kind) => ({
+  key: kind,
+  kind,
+  group: "Logic",
+  ...kindVisuals[kind],
+}));
 
 /** Palette entries that call existing agents (used by workflows and as sub-agents). */
 export function agentNodeTemplates(
@@ -499,6 +513,9 @@ export function getNodeVisual(data: Pick<WorkflowNodeData, "kind" | "toolId">) {
     agent: "Agent",
     transform: "Transform",
     condition: "If / else",
+    delay: "Wait",
+    loop: "Iteration",
+    subworkflow: "Workflow",
     output: "Response",
   };
   return { icon: visual.icon, tone: visual.tone, subtitle: subtitles[data.kind] };
@@ -521,6 +538,12 @@ export function defaultNodeConfig(
       return { instruction: "Summarize the findings into clear, cited bullet points.", maxWords: 200 };
     case "condition":
       return { expression: "{{ result.confidence }} > 0.8" };
+    case "delay":
+      return { seconds: 60 };
+    case "loop":
+      return { workflowId: "", mode: "forEach", itemsField: "items", maxIterations: 10, retries: 0 };
+    case "subworkflow":
+      return { workflowId: "", version: 0, retries: 0 };
     case "output":
       return { format: "Markdown", destination: "Return to user" };
     case "tool": {

@@ -1,6 +1,6 @@
 "use client";
 
-import { Ban, CircleCheck, CircleDashed, CircleX, LoaderCircle, MinusCircle } from "lucide-react";
+import { Ban, CircleCheck, CircleDashed, CircleX, Clock, LoaderCircle, MinusCircle } from "lucide-react";
 import { AgentAvatar } from "@/components/agents/AgentVisuals";
 import { useAgents } from "@/lib/agents/store";
 import { cn } from "@/lib/cn";
@@ -11,6 +11,7 @@ import { useWorkflows } from "@/lib/workflows/store";
 const statusIcons = {
   queued: CircleDashed,
   running: LoaderCircle,
+  waiting: Clock,
   success: CircleCheck,
   failed: CircleX,
   cancelled: Ban,

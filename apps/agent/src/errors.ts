@@ -13,6 +13,7 @@ export class AppError extends Error {
   }
 }
 export const forbidden = (message: string) => new AppError(403, "FORBIDDEN", message);
+export const conflict = (message: string) => new AppError(409, "CONFLICT", message);
 export const notFound = (resource = "Resource") =>
   new AppError(404, "NOT_FOUND", `${resource} not found.`);
 const toBody = (

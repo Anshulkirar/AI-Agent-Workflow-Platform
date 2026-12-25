@@ -14,7 +14,7 @@ import { usePermissions } from "@/lib/organizations/permissions";
 import { cn } from "@/lib/cn";
 import { downloadFile } from "@/lib/download";
 import { formatDuration, triggerLabels } from "@/lib/runs/format";
-import { cancelRun, isActive, retryRun, useRun } from "@/lib/runs/store";
+import { cancelRun, isActive, retryRun, useRun, useRuns } from "@/lib/runs/store";
 import type { Run } from "@/lib/runs/types";
 import { toast } from "@/lib/toast";
 import { RunInputOutput } from "./RunInputOutput";
@@ -167,6 +167,11 @@ function RunDetails({ run, initialTab = "overview", reload }: { run: Run; initia
             </span>
             <span aria-hidden>·</span>
             <span>{triggerLabels[run.trigger]}</span>
+            {run.parentRunId && (
+              <Link href={`/runs/${run.parentRunId}`} className="font-medium text-primary hover:underline">
+                Parent run
+              </Link>
+            )}
           </div>
         </div>
 
@@ -210,12 +215,16 @@ function RunDetails({ run, initialTab = "overview", reload }: { run: Run; initia
           <div className="flex items-center justify-between gap-3 text-sm">
             <p className="flex min-w-0 items-center gap-2 font-medium text-primary-soft-foreground">
               <LoaderCircle size={16} className="shrink-0 animate-spin" />
-              <span className="truncate">{run.status === "queued" ? "Queued" : (current?.name ?? "Running")}</span>
+              <span className="truncate">
+                {run.status === "queued" ? "Queued" : run.status === "waiting" ? "Waiting for a delay, approval or sub-workflow" : (current?.name ?? "Running")}
+              </span>
             </p>
             <span className="shrink-0 font-semibold tabular-nums text-primary-soft-foreground">{formatDuration(elapsedMs)}</span>
           </div>
         </div>
       )}
+
+      <ChildRuns parentId={run.id} />
 
       <div role="tablist" aria-label="Run sections" className="-mx-1 flex gap-1 overflow-x-auto border-b border-border px-1">
         {tabs.map((item) => {
@@ -273,5 +282,26 @@ function RunDetails({ run, initialTab = "overview", reload }: { run: Run; initia
       </div>
 
     </div>
+  );
+}
+
+/** Runs that this run's sub-workflow, loop and agent nodes started, oldest first. */
+function ChildRuns({ parentId }: { parentId: string }) {
+  const children = useRuns().filter((item) => item.parentRunId === parentId).reverse();
+  if (!children.length) return null;
+  return (
+    <section aria-label="Sub-runs" className="rounded-2xl border border-border p-4">
+      <h2 className="text-sm font-semibold">Sub-runs ({children.length})</h2>
+      <ul className="mt-2 max-h-56 space-y-1 overflow-y-auto">
+        {children.map((child) => (
+          <li key={child.id}>
+            <Link href={`/runs/${child.id}`} className="flex items-center justify-between gap-3 rounded-lg px-2 py-1.5 text-sm hover:bg-muted">
+              <span className="truncate">{child.source.name}</span>
+              <RunStatusBadge status={child.status} />
+            </Link>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }

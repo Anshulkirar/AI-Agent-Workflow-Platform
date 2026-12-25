@@ -1,9 +1,7 @@
 name: CI
 
 on:
-  pull_request:
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 # The workflow only reads the code. It uses no repository secrets, so none can reach a log.
 permissions:

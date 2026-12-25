@@ -1,5 +1,5 @@
 import type { Pool } from "@agentflow/db";
-import type { SessionVerification } from "@agentflow/types";
+import { APPROVER_ROLES, approverRoles, type SessionVerification } from "@agentflow/types";
 import type { FastifyPluginAsync } from "fastify";
 import { z } from "zod";
 import { AppError, unauthenticated } from "../../errors.js";
@@ -37,6 +37,29 @@ export const internalRoutes: FastifyPluginAsync<Options> = async (app, { auth, o
     const resetUrl = await passwordReset.issueLink(id);
     if (!resetUrl) throw new AppError(404, "NOT_FOUND", "This reset request is no longer valid.");
     return { resetUrl };
+  });
+
+  // Queues one email per member who may decide. Repeats are ignored, so the worker can retry.
+  app.post("/notifications/approval", async (request, reply) => {
+    const input = z.object({
+      approvalId: z.uuid(),
+      organizationId: z.guid(),
+      approverRole: z.enum(APPROVER_ROLES),
+      excludeUserId: z.guid().optional(),
+      workflow: z.string().max(200),
+      url: z.url().max(500),
+    }).parse(request.body);
+    await db.query(
+      `INSERT INTO notification_outbox (dedupe_key, recipient_email, recipient_name, template, subject, variables)
+       SELECT 'approval:' || $2::text, u.email, u.name, 'approval_requested', 'A workflow is waiting for your approval', $3::jsonb
+       FROM memberships m JOIN users u ON u.id = m.user_id
+       WHERE m.organization_id = $1 AND m.role = ANY($4::text[]) AND u.suspended_at IS NULL
+         AND ($5::uuid IS NULL OR u.id <> $5)
+       ON CONFLICT (recipient_email, dedupe_key) DO NOTHING`,
+      [input.organizationId, input.approvalId, JSON.stringify({ workflow: input.workflow, url: input.url }),
+        approverRoles(input.approverRole), input.excludeUserId ?? null],
+    );
+    return reply.code(204).send();
   });
 
   // "May this user act in this workspace, and with what role?" Asked by every data-owning service.

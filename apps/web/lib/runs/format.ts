@@ -23,6 +23,7 @@ export function formatDateTime(iso: string) {
 export const runStatusMeta: Record<RunStatus, { label: string; badge: string; dot: string }> = {
   queued: { label: "Queued", badge: "bg-muted text-muted-foreground", dot: "bg-subtle-foreground" },
   running: { label: "Running", badge: "bg-primary-soft text-primary-soft-foreground", dot: "bg-primary" },
+  waiting: { label: "Waiting", badge: "bg-muted text-foreground", dot: "bg-subtle-foreground" },
   success: { label: "Success", badge: "bg-success-soft text-success", dot: "bg-success" },
   failed: { label: "Failed", badge: "bg-danger-soft text-danger", dot: "bg-danger" },
   cancelled: { label: "Cancelled", badge: "bg-muted text-muted-foreground", dot: "bg-subtle-foreground" },
@@ -35,4 +36,5 @@ export const triggerLabels: Record<RunTrigger, string> = {
   webhook: "Webhook",
   test: "Test run",
   rerun: "Rerun",
+  subworkflow: "Sub-workflow",
 };

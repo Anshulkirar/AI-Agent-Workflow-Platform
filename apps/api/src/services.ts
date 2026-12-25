@@ -79,6 +79,14 @@ export function serviceRoutes(config: Config): ServiceRoute[] {
       rewritePrefix: "/runs",
       access: "session",
     },
+    // Same upstream as runs: an approval is part of a run's state.
+    {
+      name: "approvals",
+      prefix: "/v1/approvals",
+      upstream: config.EXECUTION_SERVICE_URL,
+      rewritePrefix: "/approvals",
+      access: "session",
+    },
     {
       name: "tools",
       prefix: "/v1/tools",

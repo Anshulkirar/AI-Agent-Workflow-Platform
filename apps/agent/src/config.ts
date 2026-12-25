@@ -12,6 +12,8 @@ const envSchema = z.object({
     .default("info"),
   // Membership in the requested organization/workspace is checked there on every request.
   AUTH_SERVICE_URL: z.url().default("http://127.0.0.1:4001"),
+  /** Where evaluations start and read their runs. */
+  EXECUTION_SERVICE_URL: z.url().default("http://127.0.0.1:4004"),
   AGENT_DATABASE_URL: z.url({ protocol: /^postgres(ql)?$/ }),
 });
 

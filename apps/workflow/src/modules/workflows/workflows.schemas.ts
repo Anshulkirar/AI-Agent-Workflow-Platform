@@ -1,3 +1,4 @@
+import { APPROVER_ROLES, FLOW_LIMITS, LOOP_MODES } from "@agentflow/types";
 import { z } from "zod";
 
 export const workflowStatusSchema = z.enum([
@@ -58,6 +59,10 @@ const nodeSchema = z.object({
       "tool",
       "condition",
       "transform",
+      "approval",
+      "delay",
+      "loop",
+      "subworkflow",
       "output",
     ]),
     label: z.string().trim().min(1).max(200),
@@ -74,9 +79,24 @@ const edgeSchema = z.object({
   sourceHandle: z.string().max(100).nullable().optional(),
   label: z.string().max(200).optional(),
 });
+/** What is wrong with a delay, sub-workflow or loop node's settings, if anything. */
+function flowNodeProblem(kind: string, config: Record<string, string | number | boolean>) {
+  const whole = (value: unknown, min: number, max: number) => Number.isInteger(value) && (value as number) >= min && (value as number) <= max;
+  const optional = (name: string, min: number, max: number) =>
+    config[name] !== undefined && !whole(config[name], min, max) ? `needs ${name} between ${min} and ${max}` : null;
+  if (kind === "delay") {
+    return whole(config.seconds, 1, FLOW_LIMITS.maxDelaySeconds) ? null : `needs a delay between 1 and ${FLOW_LIMITS.maxDelaySeconds} seconds`;
+  }
+  if (kind !== "loop" && kind !== "subworkflow") return null;
+  if (!z.uuid().safeParse(config.workflowId).success) return "needs a workflow to run";
+  if (kind === "loop" && config.mode !== undefined && !LOOP_MODES.includes(config.mode as never)) return "has an unknown loop mode";
+  return optional("retries", 0, FLOW_LIMITS.maxRetries)
+    ?? (kind === "loop" ? optional("maxIterations", 1, FLOW_LIMITS.maxIterations) ?? optional("times", 1, FLOW_LIMITS.maxIterations) : null);
+}
+
 export const graphSchema = z
   .object({
-    nodes: z.array(nodeSchema).max(500),
+    nodes: z.array(nodeSchema).max(FLOW_LIMITS.maxNodes),
     edges: z.array(edgeSchema).max(1000),
   })
   .superRefine((graph, ctx) => {
@@ -122,6 +142,15 @@ export const graphSchema = z
     for (const node of graph.nodes) {
       if (node.data.kind === "tool" && !node.data.toolId)
         ctx.addIssue({ code: "custom", path: ["nodes"], message: `Tool node "${node.id}" requires toolId.` });
+      if (node.data.kind === "approval") {
+        const { approverRole, timeoutHours } = node.data.config;
+        if (approverRole !== undefined && !APPROVER_ROLES.includes(approverRole as never))
+          ctx.addIssue({ code: "custom", path: ["nodes"], message: `Approval node "${node.id}" has an unknown approver role.` });
+        if (timeoutHours !== undefined && !(typeof timeoutHours === "number" && timeoutHours > 0 && timeoutHours <= 720))
+          ctx.addIssue({ code: "custom", path: ["nodes"], message: `Approval node "${node.id}" needs a timeout between 0 and 720 hours.` });
+      }
+      const problem = flowNodeProblem(node.data.kind, node.data.config);
+      if (problem) ctx.addIssue({ code: "custom", path: ["nodes"], message: `Node "${node.id}" ${problem}.` });
       if (node.data.kind === "agent" && !node.data.config.agentId)
         ctx.addIssue({ code: "custom", path: ["nodes"], message: `Agent node "${node.id}" requires agentId.` });
     }

@@ -1,4 +1,4 @@
-import type { Pool } from "@agentflow/db";
+import { withTransaction, type Pool } from "@agentflow/db";
 import type { TenantContext, TenantScope } from "@agentflow/types";
 
 type RunRow = {
@@ -8,7 +8,7 @@ type RunRow = {
   source_id: string;
   source_name: string;
   trigger: string;
-  status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  status: "queued" | "running" | "waiting" | "waiting_approval" | "completed" | "failed" | "cancelled";
   input: unknown;
   output: unknown | null;
   error_code: string | null;
@@ -25,6 +25,13 @@ type RunRow = {
   rerun_of: string | null;
   usage: unknown | null;
   citations: unknown[] | null;
+  parent_run_id?: string | null;
+  parent_node_id?: string | null;
+  root_run_id?: string | null;
+  depth?: number;
+  workflow_version?: number | null;
+  agent_version?: number | null;
+  tools_disabled?: boolean;
   created_at: Date;
   updated_at: Date;
 };
@@ -52,6 +59,13 @@ export function toRun(row: RunRow) {
     promptTokens: row.prompt_tokens,
     completionTokens: row.completion_tokens,
     rerunOf: row.rerun_of ?? undefined,
+    parentRunId: row.parent_run_id ?? undefined,
+    parentNodeId: row.parent_node_id ?? undefined,
+    rootRunId: row.root_run_id ?? undefined,
+    depth: row.depth ?? 0,
+    workflowVersion: row.workflow_version ?? undefined,
+    agentVersion: row.agent_version ?? undefined,
+    toolsDisabled: row.tools_disabled || undefined,
     usage: row.usage ?? undefined,
     citations: row.citations ?? undefined,
     createdAt: row.created_at.toISOString(),
@@ -92,11 +106,13 @@ export class RunsRepository {
       maxAttempts: number;
       rerunOf?: string;
       idempotencyKey?: string;
+      agentVersion?: number | undefined;
+      disableTools?: boolean | undefined;
     },
   ) {
     const result = await this.db.query<RunRow>(
-      `INSERT INTO execution_runs (user_id, source_type, source_id, source_name, trigger, input, timeout_ms, max_attempts, rerun_of, organization_id, workspace_id, idempotency_key)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+      `INSERT INTO execution_runs (user_id, source_type, source_id, source_name, trigger, input, timeout_ms, max_attempts, rerun_of, organization_id, workspace_id, idempotency_key, agent_version, tools_disabled)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
        ON CONFLICT (organization_id, workspace_id, user_id, idempotency_key) DO NOTHING RETURNING *`,
       [
         tenant.userId,
@@ -111,6 +127,8 @@ export class RunsRepository {
         tenant.organizationId,
         tenant.workspaceId,
         input.idempotencyKey ?? null,
+        input.agentVersion ?? null,
+        input.disableTools ?? false,
       ],
     );
     // No row: a concurrent request with the same key inserted first.
@@ -136,6 +154,16 @@ export class RunsRepository {
     return Promise.all(result.rows.map((row) => this.withLogs(row)));
   }
 
+  /** Runs started by this run's nodes, oldest first: one per sub-workflow node, one per loop iteration. */
+  async children(scope: TenantScope, id: string) {
+    const result = await this.db.query<RunRow>(
+      `SELECT * FROM execution_runs WHERE parent_run_id = $1 AND organization_id = $2 AND workspace_id = $3
+       ORDER BY created_at, id LIMIT 200`,
+      [id, scope.organizationId, scope.workspaceId],
+    );
+    return result.rows.map(toRun);
+  }
+
   async find(scope: TenantScope, id: string) {
     const result = await this.db.query<RunRow>(
       "SELECT * FROM execution_runs WHERE id = $1 AND organization_id = $2 AND workspace_id = $3",
@@ -153,18 +181,28 @@ export class RunsRepository {
   }
 
   async cancel(scope: TenantScope, id: string) {
-    const result = await this.db.query<RunRow>(
-      `UPDATE execution_runs SET status = 'cancelled', completed_at = COALESCE(completed_at, now()),
-       duration_ms = CASE WHEN started_at IS NULL THEN 0 ELSE GREATEST(0, EXTRACT(EPOCH FROM (now() - started_at)) * 1000)::integer END, updated_at = now()
-       WHERE id = $1 AND organization_id = $2 AND workspace_id = $3 AND status IN ('queued', 'running') RETURNING *`,
-      [id, scope.organizationId, scope.workspaceId],
-    );
-    if (!result.rows[0]) return null;
-    await this.db.query(
-      "UPDATE workflow_node_runs SET status='cancelled', completed_at=COALESCE(completed_at,now()),updated_at=now() WHERE run_id=$1 AND status IN ('pending','queued','running')",
-      [id],
-    );
-    return this.withLogs(result.rows[0]);
+    const cancelled = await withTransaction(this.db, async (tx) => {
+      const result = await tx.query<RunRow>(
+        `UPDATE execution_runs SET status = 'cancelled', completed_at = COALESCE(completed_at, now()),
+         duration_ms = CASE WHEN started_at IS NULL THEN 0 ELSE GREATEST(0, EXTRACT(EPOCH FROM (COALESCE(paused_at, now()) - started_at)) * 1000 - waiting_ms)::integer END,
+         paused_at = NULL, updated_at = now()
+         WHERE id = $1 AND organization_id = $2 AND workspace_id = $3 AND status IN ('queued', 'running', 'waiting', 'waiting_approval') RETURNING *`,
+        [id, scope.organizationId, scope.workspaceId],
+      );
+      if (!result.rows[0]) return null;
+      await tx.query(
+        "UPDATE workflow_node_runs SET status='cancelled', completed_at=COALESCE(completed_at,now()),updated_at=now() WHERE run_id=$1 AND status IN ('pending','queued','running','waiting')",
+        [id],
+      );
+      await tx.query(
+        `WITH cancelled AS (
+           UPDATE run_approvals SET status = 'cancelled', decided_at = now() WHERE run_id = $1 AND status = 'pending' RETURNING id)
+         INSERT INTO approval_events (approval_id, action) SELECT id, 'cancelled' FROM cancelled`,
+        [id],
+      );
+      return result.rows[0];
+    });
+    return cancelled ? this.withLogs(cancelled) : null;
   }
 
   async start(id: string) {

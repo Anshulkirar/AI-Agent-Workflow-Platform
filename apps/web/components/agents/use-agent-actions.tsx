@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useState } from "react";
-import { Archive, ArchiveRestore, Copy, Pencil, Play, Trash2, Workflow } from "lucide-react";
+import { Archive, ArchiveRestore, Copy, History, Pencil, Play, Trash2, Workflow } from "lucide-react";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import type { MenuItem } from "@/components/ui/DropdownMenu";
 import { usePermissions } from "@/lib/organizations/permissions";
@@ -48,8 +48,10 @@ export function useAgentActions() {
   };
 
   const menuItems = (agent: Agent, options: { includeOpen?: boolean } = {}): MenuItem[] => {
-    if (!can("agents:write")) return [];
+    const history = { label: "Versions and evaluations", icon: History, onSelect: () => router.push(`/agents/${agent.id}/history`) };
+    if (!can("agents:write")) return [history];
     return [
+    history,
     ...(options.includeOpen === false
       ? []
       : [{ label: "Open builder", icon: Workflow, onSelect: () => router.push(`/agents/${agent.id}/builder`) }]),

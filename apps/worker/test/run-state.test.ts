@@ -16,7 +16,7 @@ describe("run state under redelivery", { skip: !url && "EXECUTION_TEST_DATABASE_
   before(async () => {
     await db.query(`CREATE TEMP TABLE execution_runs (id uuid PRIMARY KEY, status text, attempt int, max_attempts int, output jsonb,
       error_code text, error_message text, duration_ms int, started_at timestamptz, completed_at timestamptz,
-      created_at timestamptz DEFAULT now(), updated_at timestamptz)`);
+      created_at timestamptz DEFAULT now(), updated_at timestamptz, graph jsonb, waiting_ms bigint NOT NULL DEFAULT 0)`);
     await db.query("CREATE TEMP TABLE workflow_node_runs (run_id uuid, node_kind text, status text)");
   });
   beforeEach(() => db.query("TRUNCATE execution_runs, workflow_node_runs"));

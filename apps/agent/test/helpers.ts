@@ -3,6 +3,7 @@ import type { ResolveEntitlements, ResolveMembership } from "@agentflow/tenancy"
 import type { TenantContext } from "@agentflow/types";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
+import type { RunsClient } from "../src/modules/evaluations/runs-client.js";
 export function testDatabaseUrl() {
   const url = process.env.AGENT_TEST_DATABASE_URL;
   if (!url)
@@ -36,7 +37,7 @@ const unlimited: ResolveEntitlements = async () => ({
   planName: "Enterprise",
   entitlements: { agents: -1, workflows: -1, team_members: -1, knowledge_gb: -1 },
 });
-export async function setupTestApp(memberships: TenantContext[] = [], resolveEntitlements = unlimited) {
+export async function setupTestApp(memberships: TenantContext[] = [], resolveEntitlements = unlimited, runs?: RunsClient) {
   const config = loadConfig({
     INTERNAL_API_TOKEN: "test-internal-token-of-at-least-32-characters",
     NODE_ENV: "test",
@@ -44,7 +45,7 @@ export async function setupTestApp(memberships: TenantContext[] = [], resolveEnt
     AGENT_DATABASE_URL: testDatabaseUrl(),
   });
   const db = createPool(config.AGENT_DATABASE_URL, { max: 4 });
-  const app = buildApp({ config, db, resolveMembership: fakeMembership(memberships), resolveEntitlements });
+  const app = buildApp({ config, db, resolveMembership: fakeMembership(memberships), resolveEntitlements, ...(runs && { runs }) });
   await app.ready();
   return {
     app,

@@ -249,6 +249,7 @@ services:
       NODE_ENV: production
       HOST: 0.0.0.0
       PORT: 4003
+      EXECUTION_SERVICE_URL: http://execution:4004
       AGENT_DATABASE_URL: postgres://agent_service:${AGENT_DB_PASSWORD:?AGENT_DB_PASSWORD is required}@postgres:5432/agentflow_agent
     depends_on:
       auth:

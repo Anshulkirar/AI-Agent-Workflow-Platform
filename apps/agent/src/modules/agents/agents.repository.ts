@@ -1,7 +1,20 @@
 import { limitOf, lockQuota, planLimitMessage, type PlanEntitlements } from "@agentflow/tenancy";
 import { AppError } from "../../errors.js";
-import type { Pool } from "@agentflow/db";
+import { withTransaction, type Pool } from "@agentflow/db";
 import type { AgentDefinition, TenantContext, TenantScope } from "@agentflow/types";
+import { recordAudit } from "../audit/audit.js";
+
+const CONFIG_FIELDS = ["instructions", "tools", "knowledge", "settings", "workflow"] as const;
+
+// jsonb reorders keys, so values are compared without regard to key order.
+const stable = (value: unknown): string =>
+  Array.isArray(value) ? `[${value.map(stable).join(",")}]`
+    : value && typeof value === "object"
+      ? `{${Object.entries(value).filter(([, item]) => item !== undefined).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => `${key}:${stable(item)}`).join(",")}}`
+      : JSON.stringify(value ?? null);
+
+/** Numbered after the highest version, not the current one: an older version may have been activated. */
+const NEXT_VERSION = "SELECT COALESCE(max(version), 0) + 1 AS next FROM agent_versions WHERE agent_id = $1";
 
 type AgentRow = {
   id: string;
@@ -190,9 +203,13 @@ export class AgentsRepository {
           knowledge = patch.knowledge ?? current.knowledge,
           settings = patch.settings ?? current.settings,
           workflow = patch.workflow ?? current.workflow;
-        const version = current.version + 1;
+        const next = { instructions, tools, knowledge, settings, workflow };
+        const changed = CONFIG_FIELDS.filter((field) => stable(next[field]) !== stable(current[field]));
+        const version = (await client.query<{ next: number }>(NEXT_VERSION, [id])).rows[0]!.next;
+        const changelog = changed.length ? `Updated ${changed.join(", ")}` : "Saved without changes";
+        await recordAudit(client, tenant, id, "version.created", { version, changed });
         await client.query(
-          `INSERT INTO agent_versions (agent_id,user_id,version,instructions,tools,knowledge,settings,workflow,changelog) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'Configuration updated')`,
+          `INSERT INTO agent_versions (agent_id,user_id,version,instructions,tools,knowledge,settings,workflow,changelog) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
           [
             id,
             tenant.userId,
@@ -204,6 +221,7 @@ export class AgentsRepository {
             workflow === undefined || workflow === null
               ? null
               : JSON.stringify(workflow),
+            changelog,
           ],
         );
         await client.query(
@@ -221,15 +239,40 @@ export class AgentsRepository {
       client.release();
     }
   }
-  async remove(scope: TenantScope, id: string) {
-    return (
-      (
-        await this.db.query(
-          "DELETE FROM agents WHERE id=$1 AND organization_id=$2 AND workspace_id=$3 RETURNING id",
-          [id, scope.organizationId, scope.workspaceId],
-        )
-      ).rowCount === 1
-    );
+  async remove(tenant: TenantContext, id: string) {
+    return withTransaction(this.db, async (tx) => {
+      const { rows } = await tx.query<{ name: string }>(
+        "DELETE FROM agents WHERE id=$1 AND organization_id=$2 AND workspace_id=$3 RETURNING name",
+        [id, tenant.organizationId, tenant.workspaceId],
+      );
+      if (rows[0]) await recordAudit(tx, tenant, id, "agent.deleted", { name: rows[0].name });
+      return Boolean(rows[0]);
+    });
+  }
+  /**
+   * Makes a new version with an earlier one's configuration; no history is changed. Refused when
+   * the agent has moved on from the version the person was looking at.
+   */
+  async rollback(tenant: TenantContext, id: string, target: number, expectedCurrent: number, reason?: string) {
+    return withTransaction(this.db, async (tx) => {
+      const agent = (await tx.query<{ current_version: number }>(
+        "SELECT current_version FROM agents WHERE id=$1 AND organization_id=$2 AND workspace_id=$3 FOR UPDATE",
+        [id, tenant.organizationId, tenant.workspaceId],
+      )).rows[0];
+      if (!agent) return { error: "missing" as const };
+      if (agent.current_version !== expectedCurrent) return { error: "stale" as const, current: agent.current_version };
+      if (target === agent.current_version) return { error: "current" as const };
+      const version = (await tx.query<{ next: number }>(NEXT_VERSION, [id])).rows[0]!.next;
+      const copied = await tx.query(
+        `INSERT INTO agent_versions (agent_id,user_id,version,instructions,tools,knowledge,settings,workflow,changelog)
+         SELECT agent_id,$3,$4,instructions,tools,knowledge,settings,workflow,$5 FROM agent_versions WHERE agent_id=$1 AND version=$2`,
+        [id, target, tenant.userId, version, `Rolled back to version ${target}${reason ? `: ${reason}` : ""}`],
+      );
+      if (!copied.rowCount) return { error: "missing" as const };
+      await tx.query("UPDATE agents SET current_version=$1,updated_at=now() WHERE id=$2", [version, id]);
+      await recordAudit(tx, tenant, id, "version.rolled_back", { from: agent.current_version, to: target, version, ...(reason && { reason }) });
+      return { version };
+    });
   }
   async createVersion(
     tenant: TenantContext,
@@ -246,6 +289,7 @@ export class AgentsRepository {
     const client = await this.db.connect();
     try {
       await client.query("BEGIN");
+      await client.query("SELECT 1 FROM agents WHERE id=$1 AND organization_id=$2 AND workspace_id=$3 FOR UPDATE", [id, tenant.organizationId, tenant.workspaceId]);
       const current = (
         await client.query<{ version: number }>(
           "SELECT v.version FROM agent_versions v JOIN agents a ON a.id=v.agent_id WHERE a.id=$1 AND a.organization_id=$2 AND a.workspace_id=$3 AND v.version=a.current_version",
@@ -256,7 +300,8 @@ export class AgentsRepository {
         await client.query("ROLLBACK");
         return null;
       }
-      const version = current.version + 1;
+      const version = (await client.query<{ next: number }>(NEXT_VERSION, [id])).rows[0]!.next;
+      await recordAudit(client, tenant, id, "version.created", { version });
       await client.query(
         `INSERT INTO agent_versions (agent_id,user_id,version,instructions,tools,knowledge,settings,workflow,changelog) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
         [
@@ -289,7 +334,7 @@ export class AgentsRepository {
   async versions(scope: TenantScope, id: string) {
     return (
       await this.db.query(
-        `SELECT v.id,v.agent_id,v.version,v.instructions,v.tools,v.knowledge,v.settings,v.workflow,v.changelog,v.created_at,a.current_version FROM agent_versions v JOIN agents a ON a.id=v.agent_id WHERE a.id=$1 AND a.organization_id=$2 AND a.workspace_id=$3 ORDER BY v.version DESC`,
+        `SELECT v.id,v.agent_id,v.version,v.instructions,v.tools,v.knowledge,v.settings,v.workflow,v.changelog,v.created_at,v.user_id,a.current_version FROM agent_versions v JOIN agents a ON a.id=v.agent_id WHERE a.id=$1 AND a.organization_id=$2 AND a.workspace_id=$3 ORDER BY v.version DESC`,
         [id, scope.organizationId, scope.workspaceId],
       )
     ).rows;
@@ -298,21 +343,23 @@ export class AgentsRepository {
     return (
       (
         await this.db.query(
-          `SELECT v.id,v.agent_id,v.version,v.instructions,v.tools,v.knowledge,v.settings,v.workflow,v.changelog,v.created_at,a.current_version FROM agent_versions v JOIN agents a ON a.id=v.agent_id WHERE a.id=$1 AND a.organization_id=$2 AND a.workspace_id=$3 AND v.version=$4`,
+          `SELECT v.id,v.agent_id,v.version,v.instructions,v.tools,v.knowledge,v.settings,v.workflow,v.changelog,v.created_at,v.user_id,a.current_version FROM agent_versions v JOIN agents a ON a.id=v.agent_id WHERE a.id=$1 AND a.organization_id=$2 AND a.workspace_id=$3 AND v.version=$4`,
           [id, scope.organizationId, scope.workspaceId, version],
         )
       ).rows[0] ?? null
     );
   }
-  async activateVersion(scope: TenantScope, id: string, version: number) {
-    return (
-      (
-        await this.db.query(
+  async activateVersion(tenant: TenantContext, id: string, version: number) {
+    return withTransaction(this.db, async (tx) => {
+      const activated = (
+        await tx.query(
           `UPDATE agents a SET current_version=$4,updated_at=now() FROM agent_versions v WHERE a.id=$1 AND a.organization_id=$2 AND a.workspace_id=$3 AND v.agent_id=a.id AND v.version=$4 RETURNING a.id`,
-          [id, scope.organizationId, scope.workspaceId, version],
+          [id, tenant.organizationId, tenant.workspaceId, version],
         )
-      ).rowCount === 1
-    );
+      ).rowCount === 1;
+      if (activated) await recordAudit(tx, tenant, id, "version.activated", { version });
+      return activated;
+    });
   }
   private async withCurrentDefinition(row: AgentRow) {
     const result = await this.db.query<{

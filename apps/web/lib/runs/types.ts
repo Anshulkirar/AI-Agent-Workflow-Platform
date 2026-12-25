@@ -1,8 +1,8 @@
 import type { WorkflowNodeKind } from "@/lib/agents/types";
 
-export type RunStatus = "queued" | "running" | "success" | "failed" | "cancelled";
+export type RunStatus = "queued" | "running" | "waiting" | "success" | "failed" | "cancelled";
 export type StepStatus = "pending" | "running" | "success" | "failed" | "skipped";
-export type RunTrigger = "manual" | "api" | "schedule" | "webhook" | "test" | "rerun";
+export type RunTrigger = "manual" | "api" | "schedule" | "webhook" | "test" | "rerun" | "subworkflow";
 export type RunLogLevel = "debug" | "info" | "success" | "warn" | "error";
 export type RunSourceType = "agent" | "workflow";
 
@@ -55,6 +55,8 @@ export type Run = {
   source: RunSource;
   status: RunStatus;
   trigger: RunTrigger;
+  /** Set when a node of another run started this one. */
+  parentRunId?: string;
   model: string;
   input: string;
   output: string | null;

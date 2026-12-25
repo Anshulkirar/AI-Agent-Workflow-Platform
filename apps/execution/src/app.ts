@@ -5,6 +5,8 @@ import Fastify, { type FastifyInstance } from "fastify";
 import type { Redis } from "ioredis";
 import type { Config } from "./config.js";
 import { registerErrorHandling } from "./errors.js";
+import { ApprovalsRepository } from "./modules/approvals/approvals.repository.js";
+import { approvalsRoutes } from "./modules/approvals/approvals.routes.js";
 import { RunsRepository } from "./modules/runs/runs.repository.js";
 import { runsRoutes } from "./modules/runs/runs.routes.js";
 
@@ -32,7 +34,9 @@ export function buildApp({
 
   registerErrorHandling(app);
   registerTenancy(app, resolveMembership, config.INTERNAL_API_TOKEN);
-  runsRoutes(app, new RunsRepository(db), redis, config);
+  const runs = new RunsRepository(db);
+  runsRoutes(app, runs, redis, config);
+  approvalsRoutes(app, new ApprovalsRepository(db), runs, redis);
 
   app.get("/health", async (_request, reply) => {
     try {

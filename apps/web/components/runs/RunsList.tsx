@@ -25,6 +25,7 @@ const statusFilters: { value: StatusFilter; label: string }[] = [
   { value: "running", label: "Running" },
   { value: "success", label: "Success" },
   { value: "failed", label: "Failed" },
+  { value: "waiting", label: "Waiting" },
   { value: "cancelled", label: "Cancelled" },
 ];
 

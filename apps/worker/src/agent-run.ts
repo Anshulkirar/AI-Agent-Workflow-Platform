@@ -17,6 +17,8 @@ export type AgentDefinition = {
   /** Ids of the knowledge sources linked in the agent's settings. */
   knowledge?: string[];
   settings: { model?: string; temperature?: number; maxTokens?: number; retrievalTopK?: number } | null;
+  /** Set on the run, not the agent: the model is offered no tools at all. */
+  toolsDisabled?: boolean;
 };
 
 export type ToolStep = {
@@ -52,11 +54,11 @@ const MAX_RESULT_CHARS = 20_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** The agent's current version snapshot, only if it lives in the run's workspace. */
-export async function fetchAgentDefinition(agentServiceUrl: string, internalToken: string, agentId: string, scope: TenantScope) {
+export async function fetchAgentDefinition(agentServiceUrl: string, internalToken: string, agentId: string, scope: TenantScope, version?: number) {
   const response = await fetch(`${agentServiceUrl.replace(/\/$/, "")}/internal/agents/${agentId}/definition`, {
     method: "POST",
     headers: { "content-type": "application/json", ...internalHeaders(internalToken) },
-    body: JSON.stringify({ organizationId: scope.organizationId, workspaceId: scope.workspaceId }),
+    body: JSON.stringify({ organizationId: scope.organizationId, workspaceId: scope.workspaceId, ...(version && { version }) }),
     signal: AbortSignal.timeout(10_000),
   });
   if (response.status === 404) throw new LlmError("AGENT_NOT_FOUND", "Agent not found.", false);
@@ -101,12 +103,14 @@ export async function runAgent(
   // One deadline for the whole loop, model and tool calls together.
   const signal = AbortSignal.timeout(timeoutMs);
 
-  const listed = agent.tools.filter((reference) => UUID.test(reference));
-  if (listed.length < agent.tools.length) {
-    const unknown = agent.tools.filter((reference) => !UUID.test(reference)).join(", ");
+  const references = agent.toolsDisabled ? [] : agent.tools;
+  const listed = references.filter((reference) => UUID.test(reference));
+  if (listed.length < references.length) {
+    const unknown = references.filter((reference) => !UUID.test(reference)).join(", ");
     await addLog(runId, "warn", `These tools are not connected integrations and are unavailable: ${unknown}`);
   }
-  const byName = nameTools(await deps.tools.list(context, agent.id, listed));
+  const byName = nameTools(agent.toolsDisabled ? [] : await deps.tools.list(context, agent.id, listed));
+  if (agent.toolsDisabled && agent.tools.length) await addLog(runId, "info", "Tools are turned off for this run.");
   const offered: LlmTool[] = [...byName].map(([name, tool]) => ({ name, description: tool.description, inputSchema: tool.inputSchema }));
 
   await addLog(runId, "info", `Calling ${provider} model ${model} (agent version ${agent.version}) with ${offered.length} tool(s)`);

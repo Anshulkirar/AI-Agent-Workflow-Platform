@@ -7,7 +7,8 @@
 type Row = Record<string, any>;
 type Database = { query: (sql: string, values: unknown[]) => Promise<{ rows: Row[]; rowCount?: number | null }> };
 
-const DURATION = "GREATEST(0, EXTRACT(EPOCH FROM (now() - COALESCE(started_at, now()))) * 1000)::integer";
+// Time spent waiting for an approval is not execution time.
+const DURATION = "GREATEST(0, EXTRACT(EPOCH FROM (now() - COALESCE(started_at, now()))) * 1000 - waiting_ms)::integer";
 
 export async function failRun(db: Database, id: string, message: string, code: string | null = null) {
   const result = await db.query(
@@ -28,7 +29,13 @@ export async function beginRun(db: Database, id: string, maxDeliveries: number):
   if (!run || !["queued", "running"].includes(run.status)) return null;
 
   if (run.status === "running") {
-    const tools = await db.query("SELECT 1 FROM workflow_node_runs WHERE run_id = $1 AND node_kind = 'tool' AND status <> 'skipped' LIMIT 1", [id]);
+    // A run that has paused keeps its finished nodes' results, so those tools are not called again.
+    const tools = await db.query(
+      `SELECT 1 FROM workflow_node_runs n JOIN execution_runs r ON r.id = n.run_id
+       WHERE n.run_id = $1 AND n.node_kind = 'tool' AND n.status <> 'skipped'
+         AND (r.graph IS NULL OR n.status <> 'completed') LIMIT 1`,
+      [id],
+    );
     const reason = tools.rows.length
       ? "The worker stopped after a tool had been called. The run was not repeated, to avoid doing the same thing twice."
       : run.attempt >= Math.max(run.max_attempts, maxDeliveries)

@@ -9,7 +9,7 @@ import { AgentAvatar } from "@/components/agents/AgentVisuals";
 import { WorkflowBuilder } from "@/components/agents/builder/WorkflowBuilder";
 import { buttonVariants } from "@/components/ui/button";
 import { useHydrated } from "@/components/ui/use-hydrated";
-import { agentNodeTemplates } from "@/lib/agents/catalog";
+import { agentNodeTemplates, flowTemplates } from "@/lib/agents/catalog";
 import { useAgents } from "@/lib/agents/store";
 import { useWorkflow, workflowStore } from "@/lib/workflows/store";
 import type { WorkflowRecord } from "@/lib/workflows/types";
@@ -61,6 +61,7 @@ export function WorkflowBuilderPage({ id }: { id: string }) {
 function WorkflowCanvas({ workflow }: { workflow: WorkflowRecord }) {
   const agents = useAgents();
   const agentTemplates = useMemo(() => agentNodeTemplates(agents.filter((agent) => agent.status !== "archived")), [agents]);
+  const templates = useMemo(() => [...flowTemplates, ...agentTemplates], [agentTemplates]);
   // Read once on mount so later store updates (e.g. run counts) don't reset the canvas.
   const [initialGraph] = useState(workflow.graph);
 
@@ -85,7 +86,7 @@ function WorkflowCanvas({ workflow }: { workflow: WorkflowRecord }) {
       advancedSettingsHref={`/workflows/${workflow.id}/edit`}
       runSource={{ type: "workflow", id: workflow.id, name: workflow.name }}
       settingsTitle="Workflow Settings"
-      extraTemplates={agentTemplates}
+      extraTemplates={templates}
       onSave={(graph, settings) => workflowStore.saveGraph(workflow.id, graph, settings)}
       onRunComplete={(run) => workflowStore.recordRun(workflow.id, run.status === "success", run.durationMs)}
     />

@@ -280,3 +280,70 @@ export const CREDIT_PRICING = {
   workflow_execution: 1,
   tool_call: 1,
 } as const;
+
+// --- Human approval (workflow approval nodes) ---
+
+/** Who an approval node may ask for: this role or a more powerful one. Viewers never decide. */
+export const APPROVER_ROLES = ["owner", "admin", "developer", "member"] as const;
+export type ApproverRole = (typeof APPROVER_ROLES)[number];
+
+/** The roles that satisfy `required`. Empty for a value this build doesn't know. */
+export function approverRoles(required: ApproverRole): OrgRole[] {
+  const last = APPROVER_ROLES.indexOf(required);
+  return last < 0 ? [] : ORG_ROLES.slice(0, last + 1);
+}
+
+export function canDecideApproval(
+  actor: { role: OrgRole; userId: string },
+  approval: { approverRole: ApproverRole; requireDifferentPerson: boolean; requestedBy: string },
+): boolean {
+  if (approval.requireDifferentPerson && actor.userId === approval.requestedBy) return false;
+  return approverRoles(approval.approverRole).includes(actor.role);
+}
+
+export type ApprovalStatus = "pending" | "approved" | "rejected" | "expired" | "cancelled";
+export type ApprovalEvent = {
+  id: number;
+  actorId: string | null;
+  action: "requested" | "commented" | "approved" | "rejected" | "expired" | "cancelled";
+  comment: string | null;
+  createdAt: string;
+};
+export type Approval = {
+  id: string;
+  runId: string;
+  nodeId: string;
+  workflowId: string;
+  workflowName: string;
+  title: string;
+  instructions: string;
+  payload: unknown;
+  approverRole: ApproverRole;
+  requireDifferentPerson: boolean;
+  requestedBy: string;
+  status: ApprovalStatus;
+  expiresAt: string;
+  decidedBy: string | null;
+  decidedAt: string | null;
+  createdAt: string;
+  /** Whether the caller may approve or reject it now. */
+  canDecide: boolean;
+  /** Only on a single approval. */
+  events?: ApprovalEvent[];
+};
+
+/** Hard limits on advanced workflow execution. The API validates against them and the worker enforces them. */
+export const FLOW_LIMITS = {
+  maxNodes: 200,
+  maxDelaySeconds: 7 * 24 * 3600,
+  defaultIterations: 10,
+  maxIterations: 100,
+  maxRetries: 5,
+  /** Levels of sub-workflows below the run a person started. */
+  maxDepth: 5,
+  /** All runs started, directly or indirectly, by one run. */
+  maxChildRuns: 200,
+  maxLoopResultBytes: 1_000_000,
+} as const;
+export const LOOP_MODES = ["forEach", "times", "until"] as const;
+export type LoopMode = (typeof LOOP_MODES)[number];
